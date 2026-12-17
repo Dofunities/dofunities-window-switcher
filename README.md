@@ -70,51 +70,6 @@ et active la fenêtre du chef. Ouvrez son tchat, collez avec **Ctrl+V**
 manuellement la fenêtre du chef. Si un nom est introuvable, le presse-papiers
 n’est pas remplacé.
 
-## Mises à jour
-
-Au démarrage, l’interface recherche les versions stables sur GitHub.
-Lorsqu’une mise à jour est disponible, cliquez sur son icône dans la barre
-supérieure pour la télécharger et l’installer, puis relancez l’application.
-La configuration est conservée.
-
-Les binaires ne sont pas signés et peuvent déclencher un avertissement de
-sécurité. Sur macOS, rendez le fichier téléchargé exécutable avec
-`chmod +x ./dofunities-macos-aarch64` (ou `dofunities-macos-x86_64` sur Intel).
-
-Pour publier une version, lancez le workflow **Create version** sur la branche
-par défaut dans GitHub Actions et choisissez `patch`, `minor` ou `major`. Après
-la CI, il met à jour `Cargo.toml` et `Cargo.lock`, crée un commit et un tag,
-puis lance le workflow de publication des exécutables Windows et macOS.
-Le workflow doit pouvoir pousser sur la branche par défaut : ses permissions et
-les éventuelles règles de protection de branche doivent l'autoriser.
-En cas d'échec de la publication après création du tag, relancez les jobs en
-échec du même workflow plutôt que de créer une nouvelle version.
-
-Il reste possible de publier manuellement en mettant à jour les deux fichiers
-de version et en poussant le tag correspondant, par exemple `v0.1.1`.
-
-La CI GitHub vérifie le formatage, Clippy, les tests et la compilation de
-production sur Windows à chaque push et pull request. Elle ne publie pas de
-version.
-
-## Configuration avancée
-
-- `--list` affiche les fenêtres détectées ; `--run` lance la bascule sans
-  interface graphique. Ces modes ne recherchent pas de mise à jour.
-- La configuration utilise le fichier indiqué en argument ou, sinon,
-  `shortcuts.toml` dans le dossier courant s’il existe. Ce fichier local est
-  ignoré par Git et ne doit pas contenir les paramètres à publier. À défaut,
-  elle utilise
-  le fichier du dossier de configuration utilisateur `Dofus Window Switcher`,
-  créé au premier enregistrement si nécessaire.
-- Dans `[bindings]`, `next`, `previous`, `leader` et `slots` définissent les
-  raccourcis. Les anciennes sections `[keyboard]` et `[mouse]` restent
-  compatibles. Une entrée vide dans `slots` laisse le numéro correspondant
-  sans raccourci.
-- Sur Windows, `executables` définit les noms de processus à détecter. Sur
-  macOS, `macos_apps` accepte les noms d’application, identifiants de bundle
-  et noms d’exécutable.
-
 ## Crédits
 
 L’interface utilise les [Material Symbols](https://fonts.google.com/icons) de
