@@ -63,7 +63,7 @@ jobs:
           git config user.name 'github-actions[bot]'
           if ($LASTEXITCODE -ne 0) { throw 'Impossible de configurer le nom du bot.' }
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          if ($LASTEXITCODE -ne 0) { throw 'Impossible de configurer l’adresse du bot.' }
+          if ($LASTEXITCODE -ne 0) { throw "Impossible de configurer l'adresse du bot." }
           git add -- Cargo.toml Cargo.lock
           if ($LASTEXITCODE -ne 0) { throw 'Impossible de préparer les fichiers de version.' }
           git commit -m "chore: release $tag"
