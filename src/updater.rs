@@ -17,6 +17,18 @@ pub struct Available {
     size: u64,
 }
 
+#[cfg(test)]
+impl Available {
+    pub(crate) fn for_test() -> Self {
+        Self {
+            version: Version::new(1, 2, 3),
+            url: String::new(),
+            digest: String::new(),
+            size: 0,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Release {
     tag_name: String,

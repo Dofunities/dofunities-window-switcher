@@ -1,5 +1,7 @@
 mod class_portraits;
 mod shortcut_capture;
+#[cfg(windows)]
+mod tray;
 
 use crate::backend::{Command, Control, Mode, Update};
 use crate::shortcuts::{Action, Config, DEFAULT_SETTINGS, Settings};
@@ -11,7 +13,8 @@ use eframe::egui::{
 };
 use egui_material_icons::icons::{
     ICON_DASHBOARD, ICON_DRAG_INDICATOR, ICON_ERROR, ICON_GROUP, ICON_GROUP_ADD, ICON_HOURGLASS,
-    ICON_PAUSE, ICON_PLAY_ARROW, ICON_SAVE, ICON_SETTINGS, ICON_UNDO, ICON_WARNING,
+    ICON_PAUSE, ICON_PLAY_ARROW, ICON_SAVE, ICON_SETTINGS, ICON_SYSTEM_UPDATE_ALT, ICON_UNDO,
+    ICON_WARNING,
 };
 use shortcut_capture::{Device, Target, read_input};
 use std::io::Write;
@@ -20,7 +23,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-const APP_TITLE: &str = "Dofunities - Gestionnaire de fenetre";
+const APP_TITLE: &str = "Dofunities - Gestionnaire de fenêtres";
 const BG: Color = Color::from_rgb(19, 30, 25);
 const PANEL: Color = Color::from_rgb(29, 45, 37);
 const CARD: Color = Color::from_rgb(36, 54, 44);
@@ -32,7 +35,7 @@ const GREEN: Color = Color::from_rgb(192, 221, 130);
 const RED: Color = Color::from_rgb(255, 179, 150);
 const INK: Color = Color::from_rgb(39, 55, 39);
 
-pub fn run(path: PathBuf, contents: &str) -> Result<(), String> {
+pub fn run(path: PathBuf, contents: &str, first_run: bool) -> Result<(), String> {
     let defaults = Settings::parse(DEFAULT_SETTINGS).expect("configuration embarquée valide");
     let (settings, form_error, repair_file) = match Settings::parse(contents) {
         Ok(settings) => (settings, None, false),
@@ -77,7 +80,7 @@ pub fn run(path: PathBuf, contents: &str) -> Result<(), String> {
                 config,
                 form_error,
                 repair_file,
-                ClassPortraits::load(&cc.egui_ctx),
+                first_run,
                 &cc.egui_ctx,
             )?))
         }),
@@ -90,6 +93,7 @@ struct Interface {
     saved: Settings,
     draft: Settings,
     repair_file: bool,
+    first_run: bool,
     form_error: Option<String>,
     notification: Option<&'static str>,
     foreground_restricted: bool,
@@ -107,6 +111,10 @@ struct Interface {
     capture: Option<Capture>,
     software_update: SoftwareUpdate,
     software_update_rx: Option<Receiver<UpdateResult>>,
+    #[cfg(windows)]
+    tray: Option<tray::Tray>,
+    #[cfg(windows)]
+    quitting: bool,
 }
 
 enum SoftwareUpdate {
@@ -116,6 +124,7 @@ enum SoftwareUpdate {
     Installed,
     Failed(String),
     Current,
+    Unavailable,
 }
 
 enum UpdateResult {
@@ -138,9 +147,11 @@ impl Interface {
         config: Config,
         form_error: Option<String>,
         repair_file: bool,
-        portraits: ClassPortraits,
+        first_run: bool,
         ctx: &egui::Context,
     ) -> std::io::Result<Self> {
+        #[cfg(windows)]
+        let tray = tray::Tray::new(ctx).map_err(std::io::Error::other)?;
         let (commands, command_rx) = mpsc::channel();
         let (update_tx, updates) = mpsc::channel();
         let worker = std::thread::Builder::new()
@@ -159,6 +170,7 @@ impl Interface {
             saved: settings.clone(),
             draft: settings,
             repair_file,
+            first_run,
             form_error,
             notification: None,
             foreground_restricted: false,
@@ -172,10 +184,14 @@ impl Interface {
             pending: false,
             scanned: false,
             windows: Vec::new(),
-            portraits,
+            portraits: ClassPortraits::load(ctx),
             capture: None,
             software_update: SoftwareUpdate::Checking,
             software_update_rx: None,
+            #[cfg(windows)]
+            tray: Some(tray),
+            #[cfg(windows)]
+            quitting: false,
         };
         interface.start_on_launch();
         interface.check_software_update(ctx);
@@ -193,7 +209,10 @@ impl Interface {
                 ctx.request_repaint();
             }) {
             Ok(_) => self.software_update_rx = Some(rx),
-            Err(error) => self.software_update = SoftwareUpdate::Failed(error.to_string()),
+            Err(error) => {
+                eprintln!("Vérification des mises à jour impossible : {error}");
+                self.software_update = SoftwareUpdate::Unavailable;
+            }
         }
     }
 
@@ -223,8 +242,13 @@ impl Interface {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
-                self.software_update =
-                    SoftwareUpdate::Failed("Le service de mise à jour s’est arrêté.".into());
+                let error = "Le service de mise à jour s’est arrêté.";
+                self.software_update = if matches!(self.software_update, SoftwareUpdate::Checking) {
+                    eprintln!("Vérification des mises à jour impossible : {error}");
+                    SoftwareUpdate::Unavailable
+                } else {
+                    SoftwareUpdate::Failed(error.into())
+                };
                 self.software_update_rx = None;
                 return;
             }
@@ -234,26 +258,16 @@ impl Interface {
             UpdateResult::Checked(Ok(Some(update))) => SoftwareUpdate::Available(update),
             UpdateResult::Checked(Ok(None)) => SoftwareUpdate::Current,
             UpdateResult::Installed(Ok(())) => SoftwareUpdate::Installed,
-            UpdateResult::Checked(Err(error)) | UpdateResult::Installed(Err(error)) => {
-                SoftwareUpdate::Failed(error)
+            UpdateResult::Checked(Err(error)) => {
+                eprintln!("Vérification des mises à jour impossible : {error}");
+                SoftwareUpdate::Unavailable
             }
+            UpdateResult::Installed(Err(error)) => SoftwareUpdate::Failed(error),
         };
     }
 
     fn software_update_banner(&mut self, ui: &mut Ui) {
-        let mut install = None;
         match &self.software_update {
-            SoftwareUpdate::Available(update) => {
-                let update = update.clone();
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!("Version {} disponible", update.version)).color(GOLD),
-                    );
-                    if ui.button("Télécharger et installer").clicked() {
-                        install = Some(update);
-                    }
-                });
-            }
             SoftwareUpdate::Installing => {
                 ui.label("Téléchargement et installation de la mise à jour…");
             }
@@ -268,15 +282,15 @@ impl Interface {
                     ui.horizontal(|ui| warning_text(ui, &format!("Mise à jour : {error}")));
                 });
             }
-            SoftwareUpdate::Checking | SoftwareUpdate::Current => {}
-        }
-        if let Some(update) = install {
-            self.install_software_update(ui.ctx(), update);
+            SoftwareUpdate::Checking
+            | SoftwareUpdate::Available(_)
+            | SoftwareUpdate::Current
+            | SoftwareUpdate::Unavailable => {}
         }
     }
 
     fn start_on_launch(&mut self) {
-        if self.form_error.is_none() && !self.repair_file {
+        if !self.first_run && self.form_error.is_none() && !self.repair_file {
             match self.saved.compile() {
                 Ok(config) => self.send(Command::Start(config)),
                 Err(error) => self.form_error = Some(error),
@@ -367,10 +381,11 @@ impl Interface {
     }
 
     fn save(&mut self) {
-        match save_settings(&self.path, &self.draft) {
+        match save_settings(&self.path, &self.draft, self.first_run) {
             Ok(config) => {
                 self.saved = self.draft.clone();
                 self.repair_file = false;
+                self.first_run = false;
                 self.form_error = None;
                 self.notification = Some("Configuration enregistrée");
                 self.foreground_restricted = false;
@@ -382,6 +397,27 @@ impl Interface {
                 self.notification = None;
                 self.form_error = Some(error);
             }
+        }
+    }
+
+    fn activate_shortcuts(&mut self) {
+        let config = if self.first_run {
+            match save_settings(&self.path, &self.saved, true) {
+                Ok(config) => {
+                    self.first_run = false;
+                    Ok(config)
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            self.saved.compile()
+        };
+        match config {
+            Ok(config) => {
+                self.form_error = None;
+                self.send(Command::Start(config));
+            }
+            Err(error) => self.form_error = Some(error),
         }
     }
 
@@ -400,7 +436,7 @@ impl Interface {
                 } else if self.running {
                     (ICON_PAUSE, "Mettre en pause")
                 } else {
-                    (ICON_PLAY_ARROW, "Activer la bascule")
+                    (ICON_PLAY_ARROW, "Activer les raccourcis")
                 };
                 let button = if self.running {
                     icon_button(glyph, text)
@@ -426,10 +462,7 @@ impl Interface {
                     if self.running {
                         self.send(Command::Stop);
                     } else {
-                        match self.saved.compile() {
-                            Ok(config) => self.send(Command::Start(config)),
-                            Err(error) => self.form_error = Some(error),
-                        }
+                        self.activate_shortcuts();
                     }
                 }
                 let (state, color) = if self.running {
@@ -441,6 +474,12 @@ impl Interface {
                 ui.label(RichText::new(state).strong().color(color).size(11.0));
                 let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), egui::Sense::hover());
                 ui.painter().circle_filled(dot.center(), 3.0, color);
+                if let SoftwareUpdate::Available(update) = &self.software_update {
+                    let update = update.clone();
+                    if software_update_button(ui, &update) {
+                        self.install_software_update(ui.ctx(), update);
+                    }
+                }
             });
         });
     }
@@ -751,13 +790,8 @@ impl Interface {
                         ui.end_row();
                     }
                 });
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new("Touches et souris, seules ou combinées : F15, A, Ctrl+→, bouton latéral, molette.")
-                    .size(12.0)
-                    .color(MUTED),
-            );
             if cfg!(target_os = "macos") {
+                ui.add_space(10.0);
                 ui.label(
                     RichText::new("Sur Mac : Alt = Option, Cmd = Commande.")
                         .size(12.0)
@@ -907,6 +941,13 @@ impl Drop for Interface {
 
 impl eframe::App for Interface {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        #[cfg(windows)]
+        {
+            while let Some(action) = self.tray.as_ref().and_then(tray::Tray::next_action) {
+                tray::handle_window(ctx, &mut self.quitting, Some(action));
+            }
+            tray::handle_window(ctx, &mut self.quitting, None);
+        }
         self.receive(ctx);
         self.receive_software_update();
         if self.available {
@@ -1025,7 +1066,7 @@ fn accessibility_warning(ui: &mut Ui) -> bool {
         .inner
 }
 
-fn save_settings(path: &Path, settings: &Settings) -> Result<Config, String> {
+fn save_settings(path: &Path, settings: &Settings, new_file: bool) -> Result<Config, String> {
     let config = settings.compile()?;
     let content = toml::to_string_pretty(settings).map_err(|error| error.to_string())?;
     let write = || -> std::io::Result<()> {
@@ -1037,7 +1078,11 @@ fn save_settings(path: &Path, settings: &Settings) -> Result<Config, String> {
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
         file.write_all(content.as_bytes())?;
         file.as_file().sync_all()?;
-        file.persist(path)?;
+        if new_file {
+            file.persist_noclobber(path)?;
+        } else {
+            file.persist(path)?;
+        }
         Ok(())
     };
     write().map_err(|error| format!("Impossible d’enregistrer {} : {error}", path.display()))?;
@@ -1074,6 +1119,13 @@ fn icon(glyph: &'static str, color: Color) -> RichText {
     egui_material_icons::icon_text(glyph)
         .size(16.0)
         .color(color)
+}
+
+fn software_update_button(ui: &mut Ui, update: &crate::updater::Available) -> bool {
+    let label = format!("Télécharger et installer la version {}", update.version);
+    ui.add(Button::new(icon(ICON_SYSTEM_UPDATE_ALT, GOLD)).frame(false))
+        .on_hover_text(label)
+        .clicked()
 }
 
 fn icon_button(glyph: &'static str, text: &str) -> Button<'static> {
@@ -1167,12 +1219,12 @@ mod tests {
         let path = directory.path().join("config/shortcuts.toml");
         let mut settings = Settings::parse(DEFAULT_SETTINGS).unwrap();
         settings.mouse.slots = vec![String::new(), "Alt+WheelUp".into()];
-        save_settings(&path, &settings).unwrap();
+        save_settings(&path, &settings, false).unwrap();
         let saved = std::fs::read_to_string(&path).unwrap();
         assert_eq!(Settings::parse(&saved).unwrap(), settings);
 
         settings.keyboard.next = "UnknownKey".into();
-        assert!(save_settings(&path, &settings).is_err());
+        assert!(save_settings(&path, &settings, false).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
     }
 
@@ -1198,6 +1250,7 @@ mod tests {
             saved: settings.clone(),
             draft: settings,
             repair_file: false,
+            first_run: false,
             form_error: None,
             notification: None,
             foreground_restricted: false,
@@ -1215,6 +1268,10 @@ mod tests {
             capture: None,
             software_update: SoftwareUpdate::Current,
             software_update_rx: None,
+            #[cfg(windows)]
+            tray: None,
+            #[cfg(windows)]
+            quitting: false,
         };
         (interface, command_rx)
     }
@@ -1224,6 +1281,91 @@ mod tests {
             Shape::Text(text) if text.galley.text() == label => Some(text.visual_bounding_rect()),
             _ => None,
         })
+    }
+
+    #[test]
+    fn update_icon_appears_only_when_an_update_is_available() {
+        let ctx = egui::Context::default();
+        let (mut ui, _) = test_interface(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(760.0, 540.0));
+        let frame = |ui: &mut Interface| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| ui.render(ctx),
+            )
+        };
+
+        assert!(bounds(&frame(&mut ui), ICON_SYSTEM_UPDATE_ALT).is_none());
+        ui.software_update = SoftwareUpdate::Checking;
+        assert!(bounds(&frame(&mut ui), ICON_SYSTEM_UPDATE_ALT).is_none());
+
+        let (tx, rx) = mpsc::channel();
+        ui.software_update_rx = Some(rx);
+        tx.send(UpdateResult::Checked(Err("Dépôt inaccessible".into())))
+            .unwrap();
+        ui.receive_software_update();
+        assert!(matches!(ui.software_update, SoftwareUpdate::Unavailable));
+        let output = frame(&mut ui);
+        assert!(bounds(&output, ICON_SYSTEM_UPDATE_ALT).is_none());
+        assert!(bounds(&output, "Mise à jour : Dépôt inaccessible").is_none());
+
+        ui.software_update = SoftwareUpdate::Available(crate::updater::Available::for_test());
+        let output = frame(&mut ui);
+        let icon = bounds(&output, ICON_SYSTEM_UPDATE_ALT).expect("icône de mise à jour");
+        assert!(screen.contains_rect(icon));
+        assert!(icon.bottom() < 65.0);
+
+        ui.software_update = SoftwareUpdate::Installing;
+        let (tx, rx) = mpsc::channel();
+        ui.software_update_rx = Some(rx);
+        tx.send(UpdateResult::Installed(Err(
+            "Échec du téléchargement".into()
+        )))
+        .unwrap();
+        ui.receive_software_update();
+        assert!(matches!(ui.software_update, SoftwareUpdate::Failed(_)));
+        let output = frame(&mut ui);
+        assert!(bounds(&output, ICON_SYSTEM_UPDATE_ALT).is_none());
+        assert!(bounds(&output, "Mise à jour : Échec du téléchargement").is_some());
+    }
+
+    #[test]
+    fn update_icon_can_be_clicked_to_install() {
+        let ctx = egui::Context::default();
+        set_theme(&ctx);
+        let update = crate::updater::Available::for_test();
+        let frame = |events| {
+            let mut clicked = false;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(760.0, 540.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        clicked = software_update_button(ui, &update);
+                    });
+                },
+            );
+            (output, clicked)
+        };
+        let (output, _) = frame(vec![]);
+        let pos = bounds(&output, ICON_SYSTEM_UPDATE_ALT)
+            .expect("icône de mise à jour")
+            .center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(pos), button(true)]);
+        let (_, clicked) = frame(vec![button(false)]);
+        assert!(clicked);
     }
 
     #[test]
@@ -1244,6 +1386,83 @@ mod tests {
         ui.start_on_launch();
         assert!(commands.try_recv().is_err());
         assert!(!ui.pending);
+    }
+
+    #[test]
+    fn first_launch_stays_paused_until_explicit_activation() {
+        let ctx = egui::Context::default();
+        let directory = tempfile::tempdir().unwrap();
+        let (mut ui, commands) = test_interface(&ctx);
+        ui.path = directory.path().join("shortcuts.toml");
+        ui.first_run = true;
+
+        ui.start_on_launch();
+        assert!(commands.try_recv().is_err());
+        assert!(!ui.path.exists());
+        assert!(!ui.running);
+
+        ui.activate_shortcuts();
+        assert!(matches!(commands.try_recv(), Ok(Command::Start(_))));
+        assert!(ui.path.exists());
+        assert!(!ui.first_run);
+        ui.pending = false;
+        ui.start_on_launch();
+        assert!(matches!(commands.try_recv(), Ok(Command::Start(_))));
+    }
+
+    #[test]
+    fn first_activation_does_not_overwrite_a_new_configuration() {
+        let ctx = egui::Context::default();
+        let directory = tempfile::tempdir().unwrap();
+        let (mut ui, commands) = test_interface(&ctx);
+        ui.path = directory.path().join("shortcuts.toml");
+        ui.first_run = true;
+        std::fs::write(&ui.path, "configuration externe").unwrap();
+
+        ui.activate_shortcuts();
+        assert!(commands.try_recv().is_err());
+        assert!(ui.form_error.is_some());
+        assert_eq!(
+            std::fs::read_to_string(&ui.path).unwrap(),
+            "configuration externe"
+        );
+    }
+
+    #[test]
+    fn pause_button_stops_active_shortcuts() {
+        let ctx = egui::Context::default();
+        let (mut ui, commands) = test_interface(&ctx);
+        let (updates, receiver) = mpsc::channel();
+        ui.updates = receiver;
+        ui.running = true;
+        let frame = |ui: &mut Interface, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1080.0, 770.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| ui.render(ctx),
+            )
+        };
+        let output = frame(&mut ui, vec![]);
+        let pos = bounds(&output, "Mettre en pause").unwrap().center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut ui, vec![egui::Event::PointerMoved(pos), button(true)]);
+        frame(&mut ui, vec![button(false)]);
+        assert!(matches!(commands.try_recv(), Ok(Command::Stop)));
+        assert!(ui.pending);
+
+        updates.send(Update::Running(false)).unwrap();
+        ui.receive(&ctx);
+        assert!(!ui.running);
+        assert!(!ui.pending);
+        assert!(bounds(&frame(&mut ui, vec![]), "Activer les raccourcis").is_some());
     }
 
     #[test]
@@ -1289,7 +1508,7 @@ mod tests {
         );
         assert!(ui.capture.is_none());
         assert_eq!(ui.draft.mouse.next, "F15");
-        save_settings(&ui.path, &ui.draft).unwrap();
+        save_settings(&ui.path, &ui.draft, false).unwrap();
         let saved = std::fs::read_to_string(&ui.path).unwrap();
         assert_eq!(Settings::parse(&saved).unwrap().mouse.next, "F15");
         assert!(
@@ -1497,7 +1716,7 @@ mod tests {
         for label in [
             "Exemple-Doku",
             "Sadida",
-            "Activer la bascule",
+            "Activer les raccourcis",
             "Enregistrer",
             "RACCOURCI",
             "Copier les invitations",

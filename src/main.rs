@@ -72,9 +72,11 @@ fn run() -> Result<(), String> {
             }
         }
     };
-    let contents = match std::fs::read_to_string(&path) {
-        Ok(contents) => contents,
-        Err(error) if !explicit && error.kind() == ErrorKind::NotFound => DEFAULT_SETTINGS.into(),
+    let (contents, first_run) = match std::fs::read_to_string(&path) {
+        Ok(contents) => (contents, false),
+        Err(error) if !explicit && error.kind() == ErrorKind::NotFound => {
+            (DEFAULT_SETTINGS.into(), true)
+        }
         Err(error) => return Err(format!("{} : {error}", path.display())),
     };
     if let Some(mode) = mode {
@@ -82,7 +84,7 @@ fn run() -> Result<(), String> {
             Config::parse(&contents).map_err(|error| format!("{} : {error}", path.display()))?;
         platform::run(config, mode)
     } else {
-        gui::run(path, &contents)
+        gui::run(path, &contents, first_run)
     }
 }
 

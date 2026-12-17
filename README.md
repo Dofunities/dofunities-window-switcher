@@ -38,11 +38,20 @@ Accessibilité**. Si les raccourcis ne fonctionnent pas, vérifiez également
 Les fenêtres sont détectées automatiquement. Glissez-déposez-les pour modifier
 leur ordre et les numéros associés aux raccourcis.
 
+Au premier lancement, les raccourcis sont en pause. Cliquez sur **Activer les
+raccourcis** pour les utiliser.
+
 Cliquez sur une case pour affecter une touche, un bouton de souris ou la
 molette, avec ou sans modificateur, puis cliquez sur **Enregistrer**.
 **Mettre en pause** libère les raccourcis sans arrêter la détection. Évitez
 d’affecter une lettre ou le clic gauche seuls : les entrées assignées sont
-interceptées et ne parviennent plus au jeu.
+interceptées et ne parviennent plus au jeu. Sur Windows, les raccourcis ne
+changent pas de fenêtre lorsque l’interface de Dofunities est au premier plan.
+
+Sur Windows, fermer la fenêtre conserve l’application active dans la zone de
+notification. Cliquez sur son icône pour la rouvrir ; son menu contextuel
+permet de la quitter complètement. Windows décide si l’icône apparaît parmi
+les icônes cachées.
 
 | Action | Raccourci par défaut |
 |---|---|
@@ -64,8 +73,9 @@ n’est pas remplacé.
 ## Mises à jour
 
 Au démarrage, l’interface recherche les versions stables sur GitHub.
-**Télécharger et installer** vérifie et installe la version adaptée ; relancez
-ensuite l’application. La configuration est conservée.
+Lorsqu’une mise à jour est disponible, cliquez sur son icône dans la barre
+supérieure pour la télécharger et l’installer, puis relancez l’application.
+La configuration est conservée.
 
 Les binaires ne sont pas signés et peuvent déclencher un avertissement de
 sécurité. Sur macOS, rendez le fichier téléchargé exécutable avec

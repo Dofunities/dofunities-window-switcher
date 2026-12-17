@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentThreadId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetCurrentProcessId, GetCurrentThreadId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
@@ -212,6 +213,35 @@ struct MouseState {
     swallowed: u8,
 }
 
+impl MouseState {
+    fn handle(
+        &mut self,
+        button: Mouse,
+        bit: u8,
+        released: bool,
+        modifiers: Modifiers,
+        over_own_window: bool,
+        post: impl FnOnce(usize) -> bool,
+    ) -> bool {
+        if released {
+            let swallowed = self.swallowed & bit != 0;
+            self.swallowed &= !bit;
+            return swallowed;
+        }
+        if over_own_window {
+            return false;
+        }
+        let Some(&index) = self.bindings.get(&(button, modifiers)) else {
+            return false;
+        };
+        if !post(index) {
+            return false;
+        }
+        self.swallowed |= bit;
+        true
+    }
+}
+
 thread_local! {
     static MOUSE_STATE: RefCell<MouseState> = RefCell::default();
 }
@@ -244,13 +274,21 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
         if event.flags & LLMHF_INJECTED == 0
             && let Some((button, bit, released)) = mouse_event(wparam as u32, event.mouseData)
         {
+            let over_own_window = if !released {
+                // SAFETY: The hook provides a screen point and `pid` is valid for output.
+                unsafe {
+                    let window = WindowFromPoint(event.pt);
+                    let mut pid = 0;
+                    if !window.is_null() {
+                        GetWindowThreadProcessId(window, &mut pid);
+                    }
+                    pid != 0 && pid == GetCurrentProcessId()
+                }
+            } else {
+                false
+            };
             let swallowed = MOUSE_STATE.with(|state| {
                 let mut state = state.borrow_mut();
-                if released {
-                    let swallowed = state.swallowed & bit != 0;
-                    state.swallowed &= !bit;
-                    return swallowed;
-                }
                 let down = |key| unsafe { GetAsyncKeyState(i32::from(key)) < 0 };
                 let modifiers = Modifiers {
                     alt: down(VK_MENU),
@@ -258,21 +296,19 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     shift: down(VK_SHIFT),
                     win: down(VK_LWIN) || down(VK_RWIN),
                 };
-                let Some(&index) = state.bindings.get(&(button, modifiers)) else {
-                    return false;
-                };
-                // Keep enumeration and activation out of the low-level hook.
-                if unsafe { PostThreadMessageW(GetCurrentThreadId(), MOUSE_SHORTCUT, index, 0) }
-                    == 0
-                {
-                    eprintln!(
-                        "Impossible de transmettre le raccourci souris : {}",
-                        Error::last_os_error()
-                    );
-                    return false;
-                }
-                state.swallowed |= bit;
-                true
+                state.handle(button, bit, released, modifiers, over_own_window, |index| {
+                    // SAFETY: The current thread owns the message queue and the index is a value.
+                    if unsafe { PostThreadMessageW(GetCurrentThreadId(), MOUSE_SHORTCUT, index, 0) }
+                        == 0
+                    {
+                        eprintln!(
+                            "Impossible de transmettre le raccourci souris : {}",
+                            Error::last_os_error()
+                        );
+                        return false;
+                    }
+                    true
+                })
             });
             if swallowed {
                 return 1;
@@ -370,6 +406,30 @@ impl Drop for Timer {
     }
 }
 
+fn shortcut_action(
+    index: Option<usize>,
+    config: &Config,
+    listening: bool,
+    gui_focused: bool,
+) -> Option<Action> {
+    if !listening || gui_focused {
+        return None;
+    }
+    index.and_then(|index| config.bindings.get(index).map(|(_, action)| *action))
+}
+
+fn own_window_has_focus() -> bool {
+    // SAFETY: The foreground window handle is supplied by Windows and `pid` is valid for output.
+    unsafe {
+        let window = GetForegroundWindow();
+        let mut pid = 0;
+        if !window.is_null() {
+            GetWindowThreadProcessId(window, &mut pid);
+        }
+        pid != 0 && pid == GetCurrentProcessId()
+    }
+}
+
 pub fn run(mut config: Config, mode: Mode<'_>) -> Result<(), String> {
     let mut clients = Clients::default();
     clients
@@ -378,6 +438,7 @@ pub fn run(mut config: Config, mode: Mode<'_>) -> Result<(), String> {
     if matches!(mode, Mode::List) {
         return Ok(());
     }
+
     let mut listener = if matches!(mode, Mode::Console) {
         let listener = Listener::start(&config)?;
         mode.publish(Update::Running(true));
@@ -471,17 +532,15 @@ pub fn run(mut config: Config, mode: Mode<'_>) -> Result<(), String> {
             }
             _ => None,
         };
-        if let Some((_, action)) = index
-            .filter(|_| listener.is_some())
-            .and_then(|index| config.bindings.get(index))
-        {
+        let gui_focused = index.is_some() && matches!(mode, Mode::Gui(_)) && own_window_has_focus();
+        if let Some(action) = shortcut_action(index, &config, listener.is_some(), gui_focused) {
             match clients.refresh(&config, mode, false) {
                 Ok(()) => {
-                    let action = if *action == Action::Leader {
+                    let action = if action == Action::Leader {
                         crate::window_title::leader_slot(&clients.shown, &config.leader)
                             .map_or(Action::Leader, Action::Slot)
                     } else {
-                        *action
+                        action
                     };
                     match clients.activate(action) {
                         Ok(Activation::Activated) => {}
@@ -492,5 +551,94 @@ pub fn run(mut config: Config, mode: Mode<'_>) -> Result<(), String> {
                 Err(error) => mode.warning(format!("Détection des fenêtres : {error}")),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::Control;
+    use std::sync::mpsc;
+
+    #[test]
+    fn mouse_shortcuts_on_the_app_are_not_intercepted() {
+        let modifiers = Modifiers::default();
+        let mut state = MouseState::default();
+        for (button, bit) in [
+            (Mouse::Primary, 8),
+            (Mouse::Secondary, 16),
+            (Mouse::Middle, 1),
+            (Mouse::Back, 2),
+            (Mouse::Forward, 4),
+            (Mouse::WheelUp, 0),
+            (Mouse::WheelDown, 0),
+        ] {
+            state.bindings.insert((button, modifiers), 7);
+            assert!(!state.handle(button, bit, false, modifiers, true, |_| {
+                panic!("un événement sur l’application ne doit pas activer un raccourci")
+            }));
+        }
+        assert_eq!(state.swallowed, 0);
+
+        assert!(
+            state.handle(Mouse::Primary, 8, false, modifiers, false, |index| {
+                assert_eq!(index, 7);
+                true
+            })
+        );
+        assert!(state.handle(Mouse::Primary, 8, true, modifiers, true, |_| {
+            panic!("un relâchement ne doit pas déclencher de raccourci")
+        }));
+        assert_eq!(state.swallowed, 0);
+    }
+
+    #[test]
+    fn shortcuts_do_not_switch_windows_while_the_app_has_focus() {
+        let config = Config::parse(crate::shortcuts::DEFAULT_SETTINGS).unwrap();
+        let (index, (_, expected)) = config.bindings.iter().enumerate().next().unwrap();
+        assert_eq!(shortcut_action(Some(index), &config, true, true), None);
+        assert_eq!(
+            shortcut_action(Some(index), &config, true, false),
+            Some(*expected)
+        );
+        assert_eq!(shortcut_action(Some(index), &config, false, false), None);
+    }
+
+    #[test]
+    fn stop_command_pauses_the_windows_listener() {
+        let mut config = Config::parse(crate::shortcuts::DEFAULT_SETTINGS).unwrap();
+        config.executables = vec!["dofunities-test-no-such-process.exe".into()];
+        config.bindings.clear();
+        let start_config = config.clone();
+        let (commands, command_rx) = mpsc::channel();
+        let (updates, update_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let control = Control {
+                commands: command_rx,
+                updates,
+            };
+            run(config, Mode::Gui(&control))
+        });
+
+        commands.send(Command::Start(start_config)).unwrap();
+        loop {
+            if matches!(
+                update_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Update::Running(true)
+            ) {
+                break;
+            }
+        }
+        commands.send(Command::Stop).unwrap();
+        loop {
+            if matches!(
+                update_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Update::Running(false)
+            ) {
+                break;
+            }
+        }
+        commands.send(Command::Quit).unwrap();
+        worker.join().unwrap().unwrap();
     }
 }
