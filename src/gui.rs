@@ -750,42 +750,48 @@ impl Interface {
                     {
                         let label = ui.label(label).id;
                         ui.vertical(|ui| {
-                        let devices: Vec<_> = [Device::Any, Device::Keyboard, Device::Mouse]
-                            .into_iter()
-                            .filter(|&device| !Target { device, action }.value(&self.draft).is_empty())
-                            .collect();
-                        let devices = if devices.is_empty() { vec![Device::Any] } else { devices };
-                        for device in devices {
-                            let target = Target { device, action };
-                            let value = target.value(&self.draft);
-                            let value = value.split_once('@').map_or(value, |(label, _)| label);
-                            let text = if value.is_empty() {
-                                "Non assigné"
+                            let devices: Vec<_> = [Device::Any, Device::Keyboard, Device::Mouse]
+                                .into_iter()
+                                .filter(|&device| {
+                                    !Target { device, action }.value(&self.draft).is_empty()
+                                })
+                                .collect();
+                            let devices = if devices.is_empty() {
+                                vec![Device::Any]
                             } else {
-                                value
+                                devices
                             };
-                            let button = Button::new(RichText::new(text).monospace())
-                                .min_size(vec2(width, 28.0))
-                                .truncate();
-                            if ui
-                                .add_enabled(!self.pending, button)
-                                .labelled_by(label)
-                                .labelled_by(shortcut_label)
-                                .clicked()
-                            {
-                                self.capture = Some(Capture {
-                                    target,
-                                    resume: self.running,
-                                    error: None,
-                                    #[cfg(windows)]
-                                    keys: crate::platform::keyboard_state(),
-                                });
-                                if self.running {
-                                    self.send(Command::Stop);
+                            for device in devices {
+                                let target = Target { device, action };
+                                let value = target.value(&self.draft);
+                                let value = value.split_once('@').map_or(value, |(label, _)| label);
+                                let text = if value.is_empty() {
+                                    "Non assigné"
+                                } else {
+                                    value
+                                };
+                                let button = Button::new(RichText::new(text).monospace())
+                                    .min_size(vec2(width, 28.0))
+                                    .truncate();
+                                if ui
+                                    .add_enabled(!self.pending, button)
+                                    .labelled_by(label)
+                                    .labelled_by(shortcut_label)
+                                    .clicked()
+                                {
+                                    self.capture = Some(Capture {
+                                        target,
+                                        resume: self.running,
+                                        error: None,
+                                        #[cfg(windows)]
+                                        keys: crate::platform::keyboard_state(),
+                                    });
+                                    if self.running {
+                                        self.send(Command::Stop);
+                                    }
+                                    ui.ctx().request_repaint();
                                 }
-                                ui.ctx().request_repaint();
                             }
-                        }
                         });
                         ui.end_row();
                     }
@@ -1532,7 +1538,7 @@ mod tests {
         ui.pending = true;
         updates
             .send(Update::Invitations(Ok(
-                "/invite CharacterTwo; /invite CharacterThree".into()
+                "/invite CharacterTwo; /invite CharacterThree".into(),
             )))
             .unwrap();
         let output = ctx.run(egui::RawInput::default(), |ctx| ui.receive(ctx));
