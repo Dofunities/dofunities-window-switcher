@@ -1,0 +1,21 @@
+executables = [
+    "Dofus.exe",
+    "DofusClient.exe",
+    "DofusRetro.exe",
+    "Dofus Retro.exe",
+]
+macos_apps = [
+    "Dofus",
+    "Dofus Retro",
+    "DofusRetro",
+    "DofusClient",
+    "Dofus Beta",
+]
+
+[bindings]
+next = "Ctrl+Alt+Right"
+slots = []
+
+[keyboard]
+previous = "Ctrl+Alt+Left"
+slots = []
