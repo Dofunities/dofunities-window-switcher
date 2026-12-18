@@ -205,6 +205,41 @@ impl Clients {
         }
         Ok(Activation::Activated)
     }
+
+    /// Empile les fenêtres Dofus dans l’ordre des emplacements, sous la première, sans les activer.
+    fn stack(&self) -> Result<(), String> {
+        let windows: Vec<_> = self
+            .slots
+            .iter()
+            .flatten()
+            .filter(|window| unsafe {
+                let mut pid = 0;
+                GetWindowThreadProcessId(window.hwnd, &mut pid);
+                // Un appel synchrone bloquerait sur une fenêtre figée.
+                pid == window.pid && IsHungAppWindow(window.hwnd) == 0
+            })
+            .collect();
+        for pair in windows.windows(2) {
+            let ok = unsafe {
+                SetWindowPos(
+                    pair[1].hwnd,
+                    pair[0].hwnd,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                )
+            };
+            if ok == 0 {
+                return Err(format!(
+                    "Impossible de réordonner les fenêtres Dofus : {}",
+                    Error::last_os_error()
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -493,6 +528,8 @@ pub fn run(mut config: Config, mode: Mode<'_>) -> Result<(), String> {
                                 reorder(&mut clients.slots, &order);
                                 if let Err(error) = clients.refresh(&config, mode, true) {
                                     mode.warning(format!("Détection des fenêtres : {error}"));
+                                } else if let Err(error) = clients.stack() {
+                                    mode.warning(error);
                                 }
                             }
                             Command::PrepareInvitations(invite_config) => {

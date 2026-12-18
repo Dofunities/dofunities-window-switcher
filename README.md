@@ -56,7 +56,9 @@ Accessibilité**. Si les raccourcis ne fonctionnent pas, vérifiez également
 ## Utilisation
 
 Les fenêtres sont détectées automatiquement. Glissez-déposez-les pour modifier
-leur ordre et les numéros associés aux raccourcis.
+leur ordre et les numéros associés aux raccourcis. Sous Windows, les fenêtres
+Dofus sont aussi empilées dans cet ordre (premier plan / Alt+Tab), sans changer
+le focus.
 
 Au premier lancement, les raccourcis sont en pause. Cliquez sur **Activer les
 raccourcis** pour les utiliser.
