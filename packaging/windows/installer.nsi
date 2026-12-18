@@ -10,6 +10,9 @@ Unicode True
 !ifndef OUTPUT
   !error "OUTPUT doit désigner l'installateur."
 !endif
+!ifndef ICON
+  !error "ICON doit désigner l'icône de l'application."
+!endif
 
 Name "Dofunities"
 OutFile "${OUTPUT}"
@@ -25,8 +28,8 @@ VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 
 !define MUI_ABORTWARNING
-!define MUI_ICON "assets\app-icon.ico"
-!define MUI_UNICON "assets\app-icon.ico"
+!define MUI_ICON "${ICON}"
+!define MUI_UNICON "${ICON}"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
