@@ -1,7 +1,11 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 #[cfg(any(windows, target_os = "macos"))]
 mod backend;
 #[cfg(any(windows, target_os = "macos"))]
 mod gui;
+#[cfg(windows)]
+mod instance;
 #[cfg(any(windows, target_os = "macos"))]
 #[cfg_attr(windows, path = "windows.rs")]
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
@@ -14,11 +18,31 @@ mod slots;
 mod updater;
 #[cfg(any(windows, target_os = "macos", test))]
 mod window_title;
+#[cfg(windows)]
+mod windows_ui;
 
 fn main() -> std::process::ExitCode {
-    match run() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(windows)]
+    let console_mode = args
+        .iter()
+        .any(|arg| arg.to_string_lossy().starts_with('-'));
+    #[cfg(windows)]
+    if console_mode && let Err(error) = windows_ui::attach_console() {
+        windows_ui::show_error(&format!("Impossible d’ouvrir la console : {error}"));
+        return std::process::ExitCode::FAILURE;
+    }
+
+    match run(args) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
+            #[cfg(windows)]
+            if !console_mode {
+                windows_ui::show_error(&error);
+            } else {
+                eprintln!("{error}");
+            }
+            #[cfg(not(windows))]
             eprintln!("{error}");
             std::process::ExitCode::FAILURE
         }
@@ -26,14 +50,14 @@ fn main() -> std::process::ExitCode {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-fn run() -> Result<(), String> {
+fn run(args: Vec<std::ffi::OsString>) -> Result<(), String> {
     use backend::Mode;
     use shortcuts::{Config, DEFAULT_SETTINGS};
     use std::{io::ErrorKind, path::PathBuf};
 
     let mut mode = None;
     let mut config_path = None;
-    for arg in std::env::args_os().skip(1) {
+    for arg in args {
         if arg == "--help" || arg == "-h" {
             println!(
                 "Usage : {} [--list | --run] [chemin-vers-shortcuts.toml]",
@@ -53,6 +77,18 @@ fn run() -> Result<(), String> {
             ));
         }
     }
+
+    #[cfg(windows)]
+    let instance = if mode.is_none() {
+        match instance::Instance::acquire(instance::APP_INSTANCE_NAME)
+            .map_err(|error| format!("Impossible de vérifier l’application ouverte : {error}"))?
+        {
+            Some(instance) => Some(instance),
+            None => return Ok(()),
+        }
+    } else {
+        None
+    };
 
     let explicit = config_path.is_some();
     let path = match config_path {
@@ -84,11 +120,17 @@ fn run() -> Result<(), String> {
             Config::parse(&contents).map_err(|error| format!("{} : {error}", path.display()))?;
         platform::run(config, mode)
     } else {
-        gui::run(path, &contents, first_run)
+        gui::run(
+            path,
+            &contents,
+            first_run,
+            #[cfg(windows)]
+            instance.expect("instance graphique initialisée"),
+        )
     }
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn run() -> Result<(), String> {
+fn run(_args: Vec<std::ffi::OsString>) -> Result<(), String> {
     Err("Cette application nécessite Windows ou macOS.".into())
 }

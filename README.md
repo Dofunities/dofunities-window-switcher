@@ -71,7 +71,8 @@ changent pas de fenêtre lorsque l’interface de Dofunities est au premier plan
 Sur Windows, fermer la fenêtre conserve l’application active dans la zone de
 notification. Cliquez sur son icône pour la rouvrir ; son menu contextuel
 permet de la quitter complètement. Windows décide si l’icône apparaît parmi
-les icônes cachées.
+les icônes cachées. Un nouveau lancement réaffiche également l’application
+déjà ouverte, sans démarrer une seconde instance.
 
 | Action | Raccourci par défaut |
 |---|---|

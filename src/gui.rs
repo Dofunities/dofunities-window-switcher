@@ -23,7 +23,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-const APP_TITLE: &str = "Dofunities - Gestionnaire de fenêtres";
+pub(crate) const APP_TITLE: &str = "Dofunities - Gestionnaire de fenêtres";
 const BG: Color = Color::from_rgb(19, 30, 25);
 const PANEL: Color = Color::from_rgb(29, 45, 37);
 const CARD: Color = Color::from_rgb(36, 54, 44);
@@ -35,7 +35,12 @@ const GREEN: Color = Color::from_rgb(192, 221, 130);
 const RED: Color = Color::from_rgb(255, 179, 150);
 const INK: Color = Color::from_rgb(39, 55, 39);
 
-pub fn run(path: PathBuf, contents: &str, first_run: bool) -> Result<(), String> {
+pub fn run(
+    path: PathBuf,
+    contents: &str,
+    first_run: bool,
+    #[cfg(windows)] mut instance: crate::instance::Instance,
+) -> Result<(), String> {
     let defaults = Settings::parse(DEFAULT_SETTINGS).expect("configuration embarquée valide");
     let (settings, form_error, repair_file) = match Settings::parse(contents) {
         Ok(settings) => (settings, None, false),
@@ -74,7 +79,18 @@ pub fn run(path: PathBuf, contents: &str, first_run: bool) -> Result<(), String>
         options,
         Box::new(move |cc| {
             set_theme(&cc.egui_ctx);
-            Ok(Box::new(Interface::new(
+            #[cfg(windows)]
+            {
+                let ctx = cc.egui_ctx.clone();
+                instance.listen(move || {
+                    let id = egui::ViewportId::ROOT;
+                    ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
+                    ctx.request_repaint_of(id);
+                })?;
+            }
+            let interface = Interface::new(
                 path,
                 settings,
                 config,
@@ -82,7 +98,14 @@ pub fn run(path: PathBuf, contents: &str, first_run: bool) -> Result<(), String>
                 repair_file,
                 first_run,
                 &cc.egui_ctx,
-            )?))
+            )?;
+            #[cfg(windows)]
+            let interface = {
+                let mut interface = interface;
+                interface._instance = Some(instance);
+                interface
+            };
+            Ok(Box::new(interface))
         }),
     )
     .map_err(|error| format!("Impossible d’ouvrir l’interface : {error}"))
@@ -115,6 +138,8 @@ struct Interface {
     tray: Option<tray::Tray>,
     #[cfg(windows)]
     quitting: bool,
+    #[cfg(windows)]
+    _instance: Option<crate::instance::Instance>,
 }
 
 enum SoftwareUpdate {
@@ -192,6 +217,8 @@ impl Interface {
             tray: Some(tray),
             #[cfg(windows)]
             quitting: false,
+            #[cfg(windows)]
+            _instance: None,
         };
         interface.start_on_launch();
         interface.check_software_update(ctx);
