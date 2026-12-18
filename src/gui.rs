@@ -1305,6 +1305,8 @@ mod tests {
             tray: None,
             #[cfg(windows)]
             quitting: false,
+            #[cfg(windows)]
+            _instance: None,
         };
         (interface, command_rx)
     }
