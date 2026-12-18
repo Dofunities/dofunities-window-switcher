@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::time::Duration;
 
 const RELEASE_URL: &str =
-    "https://api.github.com/repos/thomas-coichot/dofunities-window-switcher/releases/latest";
+    "https://api.github.com/repos/Dofunities/dofunities-window-switcher/releases/latest";
 const MAX_BINARY_SIZE: u64 = 100 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
@@ -91,7 +91,7 @@ fn select_release(
         return Err("La taille du fichier de mise à jour est invalide.".into());
     }
     let expected_prefix =
-        "https://github.com/thomas-coichot/dofunities-window-switcher/releases/download/";
+        "https://github.com/Dofunities/dofunities-window-switcher/releases/download/";
     if !asset.browser_download_url.starts_with(expected_prefix) {
         return Err("L’adresse du fichier de mise à jour est invalide.".into());
     }
@@ -173,7 +173,7 @@ mod tests {
             tag_name: version.into(),
             assets: vec![Asset {
                 name: "test".into(),
-                browser_download_url: "https://github.com/thomas-coichot/dofunities-window-switcher/releases/download/v1/test".into(),
+                browser_download_url: "https://github.com/Dofunities/dofunities-window-switcher/releases/download/v1/test".into(),
                 digest: Some(format!("sha256:{}", "a".repeat(64))),
                 size: 12,
             }],

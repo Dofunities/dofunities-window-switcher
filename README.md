@@ -8,14 +8,34 @@ frappes et ne lit pas la mémoire du jeu.
 
 ### Windows
 
-Téléchargez `dofunities-windows-x86_64.exe` depuis la
-[dernière version publiée](https://github.com/thomas-coichot/dofunities-window-switcher/releases/latest)
-une fois celle-ci disponible, puis lancez-le. Aucun programme d'installation
-n'est nécessaire.
+Téléchargez `dofunities-windows-x86_64-setup.exe` depuis la
+[dernière version publiée](https://github.com/Dofunities/dofunities-window-switcher/releases/latest)
+une fois celle-ci disponible, puis suivez l'assistant d'installation. L'application
+apparaît dans le menu Démarrer et peut être désinstallée dans les paramètres
+Windows. Quittez-la depuis la zone de notification avant de la réinstaller ou
+de la désinstaller. Les réglages personnels sont conservés à la désinstallation.
 
 L'exécutable n'est pas signé : Windows SmartScreen peut afficher un
 avertissement. Avant de l'ouvrir, vérifiez que le téléchargement provient bien
 du dépôt officiel.
+
+### macOS
+
+Depuis la même page, téléchargez `dofunities-macos-aarch64.dmg` pour un Mac
+Apple Silicon ou `dofunities-macos-x86_64.dmg` pour un Mac Intel. Ouvrez le
+fichier téléchargé et glissez **Dofunities** dans **Applications**, puis lancez
+l'application depuis ce dossier. Autorisez Dofunities dans **Réglages Système →
+Confidentialité et sécurité → Accessibilité** ; si nécessaire, autorisez aussi
+**Surveillance de l’entrée**.
+
+L'application n'est actuellement ni signée par un développeur identifié ni
+notariée par Apple : macOS peut bloquer son ouverture. Après avoir vérifié sa
+provenance, consultez **Confidentialité et sécurité** dans les réglages système
+pour autoriser son ouverture. Une validation supplémentaire peut être demandée
+après une mise à jour.
+
+Les fichiers sans installateur restent disponibles pour les mises à jour
+intégrées et l'utilisation portable.
 
 ### Compiler depuis le code source
 

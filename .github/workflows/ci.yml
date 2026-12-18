@@ -28,3 +28,11 @@ jobs:
         run: ./.github/scripts/test-bump-version.ps1
       - name: Build release
         run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: Install NSIS
+        shell: pwsh
+        run: |
+          choco install nsis --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "L'installation de NSIS a échoué." }
+      - name: Build Windows installer
+        shell: pwsh
+        run: ./packaging/windows/build-installer.ps1

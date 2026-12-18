@@ -53,10 +53,28 @@ jobs:
       - name: Prepare asset
         shell: pwsh
         run: Copy-Item "target/${{ matrix.target }}/release/${{ matrix.binary }}" "${{ matrix.asset }}"
+      - name: Install NSIS
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install nsis --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "L'installation de NSIS a échoué." }
+      - name: Build Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./packaging/windows/build-installer.ps1
+      - name: Build macOS disk image
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          bash packaging/macos/build-dmg.sh "target/${{ matrix.target }}/release/dofunities" "$version" "${{ matrix.asset }}.dmg"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: ${{ matrix.asset }}
+          path: |
+            ${{ matrix.asset }}
+            ${{ runner.os == 'Windows' && 'dofunities-windows-x86_64-setup.exe' || format('{0}.dmg', matrix.asset) }}
           if-no-files-found: error
 
   publish:
