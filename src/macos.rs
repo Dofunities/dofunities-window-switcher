@@ -81,22 +81,33 @@ unsafe extern "C" {
     fn CGEventGetIntegerValueField(event: Event, field: u32) -> i64;
 }
 
+/// Owned Core Foundation reference (+1 retain count), released exactly once on drop.
+///
+/// Invariant: the pointer is non-null and owned by this value.
 struct Cf(CFTypeRef);
 
 impl Drop for Cf {
     fn drop(&mut self) {
+        // SAFETY: `Cf` owns one retain on a non-null CF object.
         unsafe { CFRelease(self.0) };
     }
 }
 
-fn name(value: &CStr) -> Cf {
-    Cf(unsafe { CFStringCreateWithCString(null(), value.as_ptr(), kCFStringEncodingUTF8) }.cast())
+fn name(value: &CStr) -> Option<Cf> {
+    // SAFETY: `value` is a valid NUL-terminated C string; the result follows the Create rule.
+    let string =
+        unsafe { CFStringCreateWithCString(null(), value.as_ptr(), kCFStringEncodingUTF8) };
+    (!string.is_null()).then(|| Cf(string.cast()))
 }
 
 fn ax_value(element: &Cf, key: &CStr) -> Result<Option<Cf>, i32> {
     let mut value = null();
-    let key = name(key);
-    match unsafe { AXUIElementCopyAttributeValue(element.0, key.0.cast(), &mut value) } {
+    let Some(key) = name(key) else {
+        return Ok(None);
+    };
+    // SAFETY: `element` and `key` are live CF objects; `value` is writable and receives a +1
+    // reference (Copy rule) that is wrapped in `Cf` below.
+    match unsafe { AXUIElementCopyAttributeValue(element.0, key.0.cast(), &raw mut value) } {
         0 => Ok((!value.is_null()).then(|| Cf(value))),
         NO_AX_VALUE | UNSUPPORTED_AX_ATTRIBUTE => Ok(None),
         error => Err(error),
@@ -105,6 +116,8 @@ fn ax_value(element: &Cf, key: &CStr) -> Result<Option<Cf>, i32> {
 
 fn ax_title(window: &Cf) -> Option<String> {
     let title = ax_value(window, c"AXTitle").ok().flatten()?;
+    // SAFETY: `title` is a live CF object whose type is checked before use as a CFString;
+    // `bytes` is writable for `capacity` bytes and NUL-terminated on success.
     unsafe {
         if CFGetTypeID(title.0) != CFStringGetTypeID() {
             return None;
@@ -170,9 +183,16 @@ impl Clients {
             {
                 continue;
             }
-            let ax_app = Cf(unsafe { AXUIElementCreateApplication(pid) });
+            // SAFETY: Create rule; a null result is rejected before wrapping.
+            let ax_app = unsafe { AXUIElementCreateApplication(pid) };
+            if ax_app.is_null() {
+                continue;
+            }
+            let ax_app = Cf(ax_app);
+            // SAFETY: `ax_app` is a live AXUIElement.
             unsafe { AXUIElementSetMessagingTimeout(ax_app.0, 0.2) };
             let array = match ax_value(&ax_app, c"AXWindows") {
+                // SAFETY: `array` is a live CF object.
                 Ok(Some(array)) if unsafe { CFGetTypeID(array.0) == CFArrayGetTypeID() } => array,
                 Ok(_) => continue,
                 Err(error) => {
@@ -189,6 +209,7 @@ impl Clients {
                             .map(|window| Window {
                                 id: window.id,
                                 app: window.app.clone(),
+                                // SAFETY: the element is live; the extra retain is owned by `Cf`.
                                 element: Cf(unsafe { CFRetain(window.element.0) }),
                                 title: window.title.clone(),
                             }),
@@ -196,31 +217,7 @@ impl Clients {
                     continue;
                 }
             };
-            let array_ref = array.0.cast();
-            for index in 0..unsafe { CFArrayGetCount(array_ref) } {
-                let element = unsafe { CFArrayGetValueAtIndex(array_ref, index) };
-                if element.is_null() || unsafe { CFGetTypeID(element) != AXUIElementGetTypeID() } {
-                    continue;
-                }
-                let existing = self.windows.iter().find(|window| {
-                    window.app.processIdentifier() == pid
-                        && unsafe { CFEqual(window.element.0, element) != 0 }
-                });
-                let id = existing.map(|window| window.id).unwrap_or_else(|| {
-                    self.last_id += 1;
-                    self.last_id
-                });
-                let element = Cf(unsafe { CFRetain(element) });
-                let title = ax_title(&element)
-                    .or_else(|| label.clone())
-                    .unwrap_or_else(|| "Dofus".into());
-                windows.push(Window {
-                    id,
-                    app: app.clone(),
-                    element,
-                    title,
-                });
-            }
+            self.collect_windows(&app, &array, label.as_deref(), &mut windows);
         }
         self.errors = errors;
         let ids: Vec<_> = windows.iter().map(|window| window.id).collect();
@@ -239,6 +236,51 @@ impl Clients {
         mode.windows(visible, &mut self.shown, force);
     }
 
+    /// Records the AX windows of `app`, keeping the ids of windows already known so their slot
+    /// numbers stay stable across scans.
+    fn collect_windows(
+        &mut self,
+        app: &Retained<NSRunningApplication>,
+        array: &Cf,
+        label: Option<&str>,
+        windows: &mut Vec<Window>,
+    ) {
+        let pid = app.processIdentifier();
+        let array_ref = array.0.cast();
+        // SAFETY: `array` was checked to be a live CFArray by the caller.
+        for index in 0..unsafe { CFArrayGetCount(array_ref) } {
+            // SAFETY: `index` is within bounds; the value is borrowed (Get rule) from `array`.
+            let element = unsafe { CFArrayGetValueAtIndex(array_ref, index) };
+            // SAFETY: `element` is non-null and kept alive by `array`.
+            if element.is_null() || unsafe { CFGetTypeID(element) != AXUIElementGetTypeID() } {
+                continue;
+            }
+            let existing = self.windows.iter().find(|window| {
+                window.app.processIdentifier() == pid
+                    // SAFETY: both references are live CF objects.
+                    && unsafe { CFEqual(window.element.0, element) != 0 }
+            });
+            let id = existing.map_or_else(
+                || {
+                    self.last_id += 1;
+                    self.last_id
+                },
+                |window| window.id,
+            );
+            // SAFETY: `element` is live; the extra retain is owned by `Cf`.
+            let element = Cf(unsafe { CFRetain(element) });
+            let title = ax_title(&element)
+                .or_else(|| label.map(str::to_owned))
+                .unwrap_or_else(|| "Dofus".into());
+            windows.push(Window {
+                id,
+                app: app.clone(),
+                element,
+                title,
+            });
+        }
+    }
+
     fn current(&self, mode: Mode<'_>) -> Option<usize> {
         let front = NSWorkspace::sharedWorkspace().frontmostApplication()?;
         let pid = front.processIdentifier();
@@ -249,7 +291,12 @@ impl Clients {
         {
             return None;
         }
-        let ax_app = Cf(unsafe { AXUIElementCreateApplication(pid) });
+        // SAFETY: Create rule; a null result is rejected before wrapping.
+        let ax_app = unsafe { AXUIElementCreateApplication(pid) };
+        if ax_app.is_null() {
+            return None;
+        }
+        let ax_app = Cf(ax_app);
         let focused = match ax_value(&ax_app, c"AXFocusedWindow") {
             Ok(value) => value?,
             Err(error) => {
@@ -263,6 +310,7 @@ impl Clients {
             .iter()
             .find(|window| {
                 window.app.processIdentifier() == pid
+                    // SAFETY: both references are live CF objects.
                     && unsafe { CFEqual(window.element.0, focused.0) != 0 }
             })
             .map(|window| window.id)
@@ -284,10 +332,13 @@ impl Clients {
             return Ok(());
         }
         let element = window.element.0;
-        unsafe { AXUIElementSetMessagingTimeout(element, 0.2) };
-        let minimized = name(c"AXMinimized");
+        let attribute_error = || "Impossible de préparer la requête d’accessibilité.".to_owned();
+        let minimized = name(c"AXMinimized").ok_or_else(attribute_error)?;
+        // SAFETY: `element` is kept alive by `window`; the attribute name and the static
+        // kCFBooleanFalse are live CF objects.
         unsafe {
             use core_foundation_sys::number::kCFBooleanFalse;
+            AXUIElementSetMessagingTimeout(element, 0.2);
             AXUIElementSetAttributeValue(element, minimized.0.cast(), kCFBooleanFalse.cast());
         }
         if !window.app.isActive()
@@ -297,8 +348,9 @@ impl Clients {
         {
             return Err("macOS a refusé la mise au premier plan du client Dofus.".into());
         }
-        let main = name(c"AXMain");
-        let raise = name(c"AXRaise");
+        let main = name(c"AXMain").ok_or_else(attribute_error)?;
+        let raise = name(c"AXRaise").ok_or_else(attribute_error)?;
+        // SAFETY: `element` is kept alive by `window`; all arguments are live CF objects.
         let error = unsafe {
             use core_foundation_sys::number::kCFBooleanTrue;
             AXUIElementSetAttributeValue(element, main.0.cast(), kCFBooleanTrue.cast());
@@ -327,15 +379,23 @@ struct TapState {
     disabled: bool,
 }
 
+/// Event tap callback.
+///
+/// # Safety
+///
+/// `context` must be the `TapState` owned by a live `Listener`, and the callback must run on
+/// the thread that polls that listener, so no other reference to the state exists meanwhile.
 unsafe extern "C" fn event_hook(
     _: *mut c_void,
     kind: u32,
     event: Event,
     context: *mut c_void,
 ) -> Event {
+    // SAFETY: guaranteed by the function contract above (see `Listener::start`/`poll`).
     let listener = unsafe { &mut *context.cast::<TapState>() };
     if kind == TAP_TIMEOUT {
         listener.swallowed.clear();
+        // SAFETY: `listener.tap` is the live tap owning this callback.
         unsafe { CGEventTapEnable(listener.tap, true) };
         return event;
     }
@@ -343,9 +403,13 @@ unsafe extern "C" fn event_hook(
         listener.disabled = true;
         return event;
     }
+    // SAFETY: `event` is the live event passed to this callback.
     let field = |key| unsafe { CGEventGetIntegerValueField(event, key) };
     let input = match kind {
-        KEY_DOWN | KEY_UP => Input::Keyboard(field(9) as u32),
+        KEY_DOWN | KEY_UP => match u32::try_from(field(9)) {
+            Ok(key) => Input::Keyboard(key),
+            Err(_) => return event,
+        },
         LEFT_DOWN | LEFT_UP => Input::Mouse(Mouse::Primary),
         RIGHT_DOWN | RIGHT_UP => Input::Mouse(Mouse::Secondary),
         OTHER_DOWN | OTHER_UP => Input::Mouse(match field(3) {
@@ -376,6 +440,7 @@ unsafe extern "C" fn event_hook(
             event
         };
     }
+    // SAFETY: `event` is the live event passed to this callback.
     let flags = unsafe { CGEventGetFlags(event) };
     let modifiers = Modifiers {
         shift: flags & (1 << 17) != 0,
@@ -404,9 +469,9 @@ fn mac_key(key: u32) -> Option<u32> {
         122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64, 79, 80, 90,
     ];
     Some(match key {
-        0x41..=0x5a => LETTERS[(key - 0x41) as usize],
-        0x30..=0x39 => DIGITS[(key - 0x30) as usize],
-        0x70..=0x83 => FUNCTION_KEYS[(key - 0x70) as usize],
+        0x41..=0x5a => *LETTERS.get(usize::try_from(key - 0x41).ok()?)?,
+        0x30..=0x39 => *DIGITS.get(usize::try_from(key - 0x30).ok()?)?,
+        0x70..=0x83 => *FUNCTION_KEYS.get(usize::try_from(key - 0x70).ok()?)?,
         0x25 => 123,
         0x26 => 126,
         0x27 => 124,
@@ -434,7 +499,9 @@ fn mac_key(key: u32) -> Option<u32> {
         0xdd => 30,
         0xde => 39,
         0x14 => 57,
-        0x60..=0x69 => [82, 83, 84, 85, 86, 87, 88, 89, 91, 92][(key - 0x60) as usize],
+        0x60..=0x69 => {
+            *[82, 83, 84, 85, 86, 87, 88, 89, 91, 92].get(usize::try_from(key - 0x60).ok()?)?
+        }
         _ => return None,
     })
 }
@@ -463,11 +530,12 @@ pub fn layout_key_label(key: u32) -> Option<String> {
     if !matches!(key, 0x30..=0x39 | 0x41..=0x5a) {
         return None;
     }
-    let key = mac_key(key)? as u16;
+    let key = u16::try_from(mac_key(key)?).ok()?;
     let mut buffer = [0; 8];
     let mut length = 0;
     let mut dead_key_state = 0;
-    // The layout data is borrowed from the retained input source for the translation.
+    // SAFETY: the input source is owned by `Cf` and the layout data (Get rule) is borrowed from
+    // it for the whole translation; every out-pointer refers to a live, writable local.
     unsafe {
         let source = TISCopyCurrentKeyboardLayoutInputSource();
         if source.is_null() {
@@ -487,9 +555,9 @@ pub fn layout_key_label(key: u32) -> Option<String> {
                 0,
                 u32::from(LMGetKbdType()),
                 1, // kUCKeyTranslateNoDeadKeysMask
-                &mut dead_key_state,
+                &raw mut dead_key_state,
                 buffer.len(),
-                &mut length,
+                &raw mut length,
                 buffer.as_mut_ptr(),
             ) != 0
         {
@@ -517,7 +585,7 @@ impl Listener {
                     Input::Keyboard(key) => Input::Keyboard(
                         mac_key(key).ok_or("Cette touche n’est pas prise en charge sur macOS.")?,
                     ),
-                    input => input,
+                    Input::Mouse(button) => Input::Mouse(button),
                 };
                 Ok(((input, shortcut.modifiers), *action))
             })
@@ -539,15 +607,20 @@ impl Listener {
         ]
         .into_iter()
         .fold(0, |mask, kind| mask | (1 << kind));
+        // SAFETY: the boxed state has a stable address and outlives the tap, which is
+        // invalidated in `Drop` before the box is freed; the callback runs on this thread.
         listener.tap =
             unsafe { CGEventTapCreate(1, 0, 0, mask, event_hook, listener.state.get().cast()) };
         if listener.tap.is_null() {
             return Err("Impossible d’écouter les raccourcis. Vérifiez Accessibilité et Surveillance de l’entrée dans Réglages Système.".into());
         }
+        // SAFETY: `listener.tap` is a live, non-null mach port.
         listener.source = unsafe { CFMachPortCreateRunLoopSource(null(), listener.tap, 0) };
         if listener.source.is_null() {
             return Err("Impossible de démarrer la boucle d’événements macOS.".into());
         }
+        // SAFETY: the tap is not enabled yet, so no callback can alias the state; the source and
+        // tap are live and removed/released in `Drop`.
         unsafe {
             (*listener.state.get()).tap = listener.tap;
             CFRunLoopAddSource(
@@ -561,8 +634,10 @@ impl Listener {
     }
 
     fn poll(&mut self) -> Result<Vec<Action>, &'static str> {
+        // SAFETY: runs the current thread's run loop; no Rust reference to the state is alive.
         let status = unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, 1) };
-        // The tap runs on this thread; access its state only after the callback returns.
+        // SAFETY: the tap callback runs on this thread and has returned, so this is the only
+        // reference to the state until the next run loop iteration.
         let state = unsafe { &mut *self.state.get() };
         if state.disabled || status == kCFRunLoopRunFinished || status == kCFRunLoopRunStopped {
             Err("macOS a interrompu l’écoute des raccourcis.")
@@ -574,6 +649,8 @@ impl Listener {
 
 impl Drop for Listener {
     fn drop(&mut self) {
+        // SAFETY: source and tap were created by `start` on this thread, are non-null when
+        // released, and are released exactly once before the state box is freed.
         unsafe {
             if !self.source.is_null() {
                 CFRunLoopRemoveSource(CFRunLoopGetCurrent(), self.source, kCFRunLoopDefaultMode);
@@ -587,9 +664,64 @@ impl Drop for Listener {
     }
 }
 
+fn is_trusted() -> bool {
+    // SAFETY: AXIsProcessTrusted takes no arguments.
+    unsafe { AXIsProcessTrusted() != 0 }
+}
+
+/// Starts listening when Accessibility is granted, reporting the resulting state to the GUI.
+fn start_listener(config: &Config, mode: Mode<'_>) -> Option<Listener> {
+    if !is_trusted() {
+        mode.publish(Update::Running(false));
+        return None;
+    }
+    match Listener::start(config) {
+        Ok(active) => {
+            mode.publish(Update::Running(true));
+            Some(active)
+        }
+        Err(error) => {
+            mode.publish(Update::Running(false));
+            mode.warning(error);
+            None
+        }
+    }
+}
+
+fn prepare_invitations(
+    clients: &mut Clients,
+    config: &Config,
+    mode: Mode<'_>,
+) -> Result<String, String> {
+    if !is_trusted() {
+        return Err(AX_PERMISSION.into());
+    }
+    autoreleasepool(|_| {
+        clients.refresh(config, mode, false);
+        let (slot, text) =
+            crate::window_title::invitation_commands(&clients.shown, &config.leader)?;
+        clients.activate(Action::Slot(slot), mode)?;
+        Ok(text)
+    })
+}
+
+fn run_actions(clients: &Clients, actions: Vec<Action>, config: &Config, mode: Mode<'_>) {
+    for action in actions {
+        let action = if action == Action::Leader {
+            crate::window_title::leader_slot(&clients.shown, &config.leader)
+                .map_or(Action::Leader, Action::Slot)
+        } else {
+            action
+        };
+        if let Err(error) = clients.activate(action, mode) {
+            mode.warning(error);
+        }
+    }
+}
+
 pub fn run(mut config: Config, mode: Mode<'_>) -> Result<(), String> {
     let mut clients = Clients::default();
-    let mut trusted = unsafe { AXIsProcessTrusted() } != 0;
+    let mut trusted = is_trusted();
     if trusted {
         autoreleasepool(|_| clients.refresh(&config, mode, true));
     } else if matches!(mode, Mode::Gui(_)) {
@@ -620,20 +752,7 @@ pub fn run(mut config: Config, mode: Mode<'_>) -> Result<(), String> {
                 Some(Command::Start(next)) => {
                     drop(listener.take());
                     config = next;
-                    if unsafe { AXIsProcessTrusted() } == 0 {
-                        mode.publish(Update::Running(false));
-                        continue;
-                    }
-                    match Listener::start(&config) {
-                        Ok(active) => {
-                            listener = Some(active);
-                            mode.publish(Update::Running(true));
-                        }
-                        Err(error) => {
-                            mode.publish(Update::Running(false));
-                            mode.warning(error);
-                        }
-                    }
+                    listener = start_listener(&config, mode);
                 }
                 Some(Command::Stop) => {
                     drop(listener.take());
@@ -646,19 +765,7 @@ pub fn run(mut config: Config, mode: Mode<'_>) -> Result<(), String> {
                     }
                 }
                 Some(Command::PrepareInvitations(invite_config)) => {
-                    let result = if unsafe { AXIsProcessTrusted() } == 0 {
-                        Err(AX_PERMISSION.into())
-                    } else {
-                        autoreleasepool(|_| {
-                            clients.refresh(&invite_config, mode, false);
-                            let (slot, text) = crate::window_title::invitation_commands(
-                                &clients.shown,
-                                &invite_config.leader,
-                            )?;
-                            clients.activate(Action::Slot(slot), mode)?;
-                            Ok(text)
-                        })
-                    };
+                    let result = prepare_invitations(&mut clients, &invite_config, mode);
                     mode.publish(Update::Invitations(result));
                 }
                 Some(Command::Quit) => return Ok(()),
@@ -667,7 +774,7 @@ pub fn run(mut config: Config, mode: Mode<'_>) -> Result<(), String> {
         }
 
         if last_scan.elapsed() >= Duration::from_secs(1) {
-            let now_trusted = unsafe { AXIsProcessTrusted() } != 0;
+            let now_trusted = is_trusted();
             if now_trusted != trusted && matches!(mode, Mode::Gui(_)) {
                 mode.publish(Update::AccessibilityBlocked(!now_trusted));
             }
@@ -688,19 +795,9 @@ pub fn run(mut config: Config, mode: Mode<'_>) -> Result<(), String> {
 
         if let Some(active) = &mut listener {
             match active.poll() {
-                Ok(actions) if !actions.is_empty() => autoreleasepool(|_| {
-                    for action in actions {
-                        let action = if action == Action::Leader {
-                            crate::window_title::leader_slot(&clients.shown, &config.leader)
-                                .map_or(Action::Leader, Action::Slot)
-                        } else {
-                            action
-                        };
-                        if let Err(error) = clients.activate(action, mode) {
-                            mode.warning(error);
-                        }
-                    }
-                }),
+                Ok(actions) if !actions.is_empty() => {
+                    autoreleasepool(|_| run_actions(&clients, actions, &config, mode));
+                }
                 Ok(_) => {}
                 Err(error) => {
                     if matches!(mode, Mode::Console) {
@@ -720,16 +817,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cross_platform_defaults_map_to_mac_arrow_and_number_keys() {
-        let config = Config::parse(include_str!("../default-shortcuts.toml")).unwrap();
+    fn cross_platform_defaults_map_only_to_mac_arrow_keys() {
+        let config = Config::parse(crate::shortcuts::DEFAULT_SETTINGS).unwrap();
         let keys: Vec<_> = config
             .bindings
             .iter()
-            .filter_map(|(binding, _)| match binding.input {
-                Input::Keyboard(key) => mac_key(key),
-                Input::Mouse(_) => None,
+            .map(|(binding, action)| {
+                let key = match binding.input {
+                    Input::Keyboard(key) => mac_key(key),
+                    Input::Mouse(_) => None,
+                };
+                (*action, key)
             })
             .collect();
-        assert_eq!(keys, [124, 123, 18, 19, 20, 21, 23, 22, 26, 28]);
+        assert_eq!(
+            keys,
+            [(Action::Next, Some(124)), (Action::Previous, Some(123))]
+        );
     }
 }

@@ -15,22 +15,22 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["NSA
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-toml = "0.9"
+toml = "1.2"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-dirs = "6"
-eframe = { version = "0.33", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
-egui_material_icons = "0.5"
+dirs = "7"
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
+egui_material_icons = "0.10"
 image = { version = "0.25", default-features = false, features = ["png"] }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
 semver = "1"
 self-replace = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = { version = "0.28", default-features = false }
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_Console",
@@ -39,3 +39,15 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[lints.rust]
+unsafe_code = "warn"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+undocumented_unsafe_blocks = "warn"

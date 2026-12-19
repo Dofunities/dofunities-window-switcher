@@ -99,3 +99,9 @@ L’interface utilise les [Material Symbols](https://fonts.google.com/icons) de
 Google (Copyright 2024 Google LLC, [Apache 2.0](LICENSE-material-symbols)), via
 [`egui_material_icons`](https://crates.io/crates/egui_material_icons)
 ([MIT](LICENSE-egui-material-icons)).
+
+Les polices [Inter](https://fonts.google.com/specimen/Inter) (Copyright 2020
+The Inter Project Authors, [OFL 1.1](LICENSE-inter)) et
+[Manrope](https://fonts.google.com/specimen/Manrope) (Copyright 2018 The
+Manrope Project Authors, [OFL 1.1](LICENSE-manrope)) sont intégrées à
+l’application.

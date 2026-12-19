@@ -31,6 +31,9 @@ impl Instance {
     pub fn acquire(base_name: &str) -> io::Result<Option<Self>> {
         let event_name = name(&format!("{base_name}-activate"));
         let mutex_name = name(&format!("{base_name}-instance"));
+        // SAFETY: names are NUL-terminated UTF-16 buffers living across the calls; returned
+        // handles are checked for null and immediately wrapped in `OwnedHandle`, which closes
+        // them exactly once; `process_id` is a valid, writable u32.
         unsafe {
             let event = CreateEventW(null(), 0, 0, event_name.as_ptr());
             if event.is_null() {
@@ -48,7 +51,7 @@ impl Instance {
                     let window = FindWindowW(null(), name(crate::gui::APP_TITLE).as_ptr());
                     if !window.is_null() {
                         let mut process_id = 0;
-                        if GetWindowThreadProcessId(window, &mut process_id) != 0
+                        if GetWindowThreadProcessId(window, &raw mut process_id) != 0
                             && process_id != 0
                             && AllowSetForegroundWindow(process_id) == 0
                         {
@@ -81,6 +84,7 @@ impl Instance {
                 .name("instance-activation".into())
                 .spawn(move || {
                     while !stopping.load(Ordering::Acquire) {
+                        // SAFETY: `event` is an owned, open handle kept alive by this thread.
                         match unsafe { WaitForSingleObject(event.as_raw_handle(), 250) } {
                             WAIT_OBJECT_0 => activate(),
                             WAIT_TIMEOUT => {}

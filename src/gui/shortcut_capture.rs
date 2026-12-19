@@ -146,6 +146,7 @@ fn read_input_with_layout(
             unit: MouseWheelUnit::Line,
             delta,
             modifiers,
+            ..
         } if device != Device::Keyboard && delta.y != 0.0 => Some((
             if delta.y > 0.0 {
                 "WheelUp"
@@ -217,7 +218,7 @@ mod tests {
         );
         let unmodified = key(Key::A, Key::A, egui::Modifiers::NONE, true);
         assert_eq!(
-            read_input(&[unmodified], Device::Any, false),
+            read_input_with_layout(&[unmodified], Device::Any, false, |_| None),
             Some(Ok("A".into()))
         );
     }
@@ -271,7 +272,7 @@ mod tests {
             *action == Action::Previous && shortcut.input == Input::Keyboard(0x7f)
         }));
         assert_eq!(
-            read_input(&[key_event(Key::A)], Device::Any, false),
+            read_input_with_layout(&[key_event(Key::A)], Device::Any, false, |_| None),
             Some(Ok("A".into()))
         );
     }
@@ -327,6 +328,8 @@ mod tests {
         let wheel = |unit, y| Event::MouseWheel {
             unit,
             delta: egui::vec2(0.0, y),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
             modifiers: egui::Modifiers::NONE,
         };
         let events = [

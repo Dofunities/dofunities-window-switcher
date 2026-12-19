@@ -112,20 +112,20 @@ mod tests {
             .get_mut(&egui::ViewportId::ROOT)
             .unwrap()
             .events = vec![egui::ViewportEvent::Close];
-        let output = ctx.run(input.clone(), |ctx| handle_window(ctx, &mut quitting, None));
+        let output = ctx.run_pass(input.clone(), |ctx| handle_window(ctx, &mut quitting, None));
         let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(commands.contains(&ViewportCommand::CancelClose));
         assert!(commands.contains(&ViewportCommand::Visible(false)));
         assert!(!quitting);
 
-        let output = ctx.run(Default::default(), |ctx| {
+        let output = ctx.run_pass(egui::RawInput::default(), |ctx| {
             handle_window(ctx, &mut quitting, Some(Action::Open));
         });
         let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(commands.contains(&ViewportCommand::Visible(true)));
         assert!(commands.contains(&ViewportCommand::Focus));
 
-        let output = ctx.run(Default::default(), |ctx| {
+        let output = ctx.run_pass(egui::RawInput::default(), |ctx| {
             handle_window(ctx, &mut quitting, Some(Action::Quit));
         });
         assert!(
@@ -134,7 +134,7 @@ mod tests {
                 .contains(&ViewportCommand::Close)
         );
         assert!(quitting);
-        let output = ctx.run(input, |ctx| handle_window(ctx, &mut quitting, None));
+        let output = ctx.run_pass(input, |ctx| handle_window(ctx, &mut quitting, None));
         assert!(
             !output.viewport_output[&egui::ViewportId::ROOT]
                 .commands

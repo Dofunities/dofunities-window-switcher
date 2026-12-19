@@ -12,6 +12,10 @@ pub enum Action {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "touches modificatrices indépendantes, combinables librement"
+)]
 pub struct Modifiers {
     pub alt: bool,
     pub ctrl: bool,
@@ -72,7 +76,7 @@ pub struct Bindings {
 
 #[derive(Clone, Debug)]
 pub struct Config {
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     pub executables: Vec<String>,
     #[cfg(target_os = "macos")]
     pub macos_apps: Vec<String>,
@@ -141,7 +145,7 @@ impl Settings {
         }
         Ok(Config {
             leader: self.leader.clone(),
-            #[cfg(any(windows, test))]
+            #[cfg(windows)]
             executables: self.executables.clone(),
             #[cfg(target_os = "macos")]
             macos_apps: self.macos_apps.clone(),

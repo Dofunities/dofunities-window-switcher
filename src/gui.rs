@@ -12,9 +12,9 @@ use eframe::egui::{
     Frame, Layout, Margin, Painter, Pos2, Rect, RichText, Shape, Stroke, Ui, Vec2, vec2,
 };
 use egui_material_icons::icons::{
-    ICON_DASHBOARD, ICON_DRAG_INDICATOR, ICON_ERROR, ICON_GROUP, ICON_GROUP_ADD, ICON_HOURGLASS,
-    ICON_PAUSE, ICON_PLAY_ARROW, ICON_SAVE, ICON_SETTINGS, ICON_SYSTEM_UPDATE_ALT, ICON_UNDO,
-    ICON_WARNING,
+    ICON_CHECK_CIRCLE, ICON_DASHBOARD, ICON_DRAG_INDICATOR, ICON_ERROR, ICON_GROUP, ICON_GROUP_ADD,
+    ICON_HOURGLASS, ICON_INFO, ICON_PAUSE, ICON_PLAY_ARROW, ICON_SAVE, ICON_SETTINGS,
+    ICON_SYSTEM_UPDATE_ALT, ICON_UNDO, ICON_WARNING,
 };
 use shortcut_capture::{Device, Target, read_input};
 use std::io::Write;
@@ -34,6 +34,14 @@ const GOLD: Color = Color::from_rgb(236, 195, 110);
 const GREEN: Color = Color::from_rgb(192, 221, 130);
 const RED: Color = Color::from_rgb(255, 179, 150);
 const INK: Color = Color::from_rgb(39, 55, 39);
+/// Espacement uniforme entre les cartes et autour d’elles.
+const GAP: f32 = 16.0;
+/// Durée d’affichage de la confirmation de copie des invitations.
+const COPIED_SNACKBAR_SECONDS: f64 = 5.0;
+#[cfg(target_os = "macos")]
+const PASTE_INSTRUCTION: &str = "Collez-les dans le tchat Dofus du chef avec Cmd+V, puis Entrée.";
+#[cfg(not(target_os = "macos"))]
+const PASTE_INSTRUCTION: &str = "Collez-les dans le tchat Dofus du chef avec Ctrl+V, puis Entrée.";
 
 pub fn run(
     path: PathBuf,
@@ -41,7 +49,8 @@ pub fn run(
     first_run: bool,
     #[cfg(windows)] mut instance: crate::instance::Instance,
 ) -> Result<(), String> {
-    let defaults = Settings::parse(DEFAULT_SETTINGS).expect("configuration embarquée valide");
+    let defaults = Settings::parse(DEFAULT_SETTINGS)
+        .map_err(|error| format!("Configuration par défaut invalide : {error}"))?;
     let (settings, form_error, repair_file) = match Settings::parse(contents) {
         Ok(settings) => (settings, None, false),
         Err(error) => (
@@ -55,7 +64,9 @@ pub fn run(
     let (config, form_error) = match settings.compile() {
         Ok(config) => (config, form_error),
         Err(error) => (
-            defaults.compile().expect("raccourcis embarqués valides"),
+            defaults
+                .compile()
+                .map_err(|error| format!("Raccourcis par défaut invalides : {error}"))?,
             Some(error),
         ),
     };
@@ -102,7 +113,7 @@ pub fn run(
             #[cfg(windows)]
             let interface = {
                 let mut interface = interface;
-                interface._instance = Some(instance);
+                interface.instance_guard = Some(instance);
                 interface
             };
             Ok(Box::new(interface))
@@ -111,6 +122,10 @@ pub fn run(
     .map_err(|error| format!("Impossible d’ouvrir l’interface : {error}"))
 }
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "indicateurs d’interface indépendants, non mutuellement exclusifs"
+)]
 struct Interface {
     path: PathBuf,
     saved: Settings,
@@ -119,14 +134,15 @@ struct Interface {
     first_run: bool,
     form_error: Option<String>,
     notification: Option<&'static str>,
+    /// Instant (en secondes, horloge egui) jusqu'auquel la confirmation de copie reste affichée.
+    copied_until: Option<f64>,
     foreground_restricted: bool,
     warning: Option<String>,
     accessibility_blocked: bool,
     commands: Sender<Command>,
     updates: Receiver<Update>,
     worker: Option<JoinHandle<()>>,
-    available: bool,
-    running: bool,
+    listener: ListenerState,
     pending: bool,
     scanned: bool,
     windows: Vec<(usize, String)>,
@@ -139,7 +155,30 @@ struct Interface {
     #[cfg(windows)]
     quitting: bool,
     #[cfg(windows)]
-    _instance: Option<crate::instance::Instance>,
+    #[allow(
+        dead_code,
+        reason = "jamais lu : conservé pour libérer le verrou d’instance unique via Drop"
+    )]
+    instance_guard: Option<crate::instance::Instance>,
+}
+
+/// État du service d’écoute des raccourcis, tel que connu de l’interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListenerState {
+    /// Le service de détection s’est arrêté : aucune commande ne peut plus aboutir.
+    Unavailable,
+    Paused,
+    Active,
+}
+
+impl ListenerState {
+    fn is_available(self) -> bool {
+        self != Self::Unavailable
+    }
+
+    fn is_active(self) -> bool {
+        self == Self::Active
+    }
 }
 
 enum SoftwareUpdate {
@@ -198,14 +237,14 @@ impl Interface {
             first_run,
             form_error,
             notification: None,
+            copied_until: None,
             foreground_restricted: false,
             warning: None,
             accessibility_blocked: false,
             commands,
             updates,
             worker: Some(worker),
-            available: true,
-            running: false,
+            listener: ListenerState::Paused,
             pending: false,
             scanned: false,
             windows: Vec::new(),
@@ -218,7 +257,7 @@ impl Interface {
             #[cfg(windows)]
             quitting: false,
             #[cfg(windows)]
-            _instance: None,
+            instance_guard: None,
         };
         interface.start_on_launch();
         interface.check_software_update(ctx);
@@ -295,6 +334,12 @@ impl Interface {
 
     fn software_update_banner(&mut self, ui: &mut Ui) {
         match &self.software_update {
+            SoftwareUpdate::Available(update) => {
+                let update = update.clone();
+                if software_update_card(ui, &update) {
+                    self.install_software_update(ui.ctx(), update);
+                }
+            }
             SoftwareUpdate::Installing => {
                 ui.label("Téléchargement et installation de la mise à jour…");
             }
@@ -309,11 +354,50 @@ impl Interface {
                     ui.horizontal(|ui| warning_text(ui, &format!("Mise à jour : {error}")));
                 });
             }
-            SoftwareUpdate::Checking
-            | SoftwareUpdate::Available(_)
-            | SoftwareUpdate::Current
-            | SoftwareUpdate::Unavailable => {}
+            SoftwareUpdate::Checking | SoftwareUpdate::Current | SoftwareUpdate::Unavailable => {}
         }
+    }
+
+    fn show_copied(&mut self, ctx: &egui::Context) {
+        self.copied_until = Some(ctx.input(|input| input.time) + COPIED_SNACKBAR_SECONDS);
+    }
+
+    fn copied_snackbar(&mut self, ctx: &egui::Context) {
+        let Some(until) = self.copied_until else {
+            return;
+        };
+        let remaining = until - ctx.input(|input| input.time);
+        if remaining <= 0.0 {
+            self.copied_until = None;
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+        egui::Area::new(egui::Id::unique("copied_snackbar"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -76.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(CARD)
+                    .stroke(Stroke::new(1.0_f32, LINE))
+                    .corner_radius(10)
+                    .inner_margin(Margin::symmetric(16, 12))
+                    .shadow(egui::Shadow {
+                        offset: [0, 4],
+                        blur: 16,
+                        spread: 0,
+                        color: Color::from_black_alpha(96),
+                    })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(icon(ICON_CHECK_CIRCLE, GREEN).size(20.0));
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new("Invitations copiées").color(TEXT).strong());
+                                ui.label(RichText::new(PASTE_INSTRUCTION).size(13.0).color(MUTED));
+                            });
+                        });
+                    });
+            });
     }
 
     fn start_on_launch(&mut self) {
@@ -340,8 +424,7 @@ impl Interface {
     }
 
     fn unavailable(&mut self, error: impl Into<String>) {
-        self.available = false;
-        self.running = false;
+        self.listener = ListenerState::Unavailable;
         self.pending = false;
         self.foreground_restricted = false;
         self.warning = Some(error.into());
@@ -358,7 +441,13 @@ impl Interface {
                     self.windows = windows;
                 }
                 Ok(Update::Running(running)) => {
-                    self.running = running;
+                    if self.listener.is_available() {
+                        self.listener = if running {
+                            ListenerState::Active
+                        } else {
+                            ListenerState::Paused
+                        };
+                    }
                     self.pending = false;
                     self.foreground_restricted = false;
                 }
@@ -370,6 +459,7 @@ impl Interface {
                 Ok(Update::InvitationsNeedFocus(text)) => {
                     self.pending = false;
                     ctx.copy_text(text);
+                    self.show_copied(ctx);
                     self.notification = Some("Invitations copiées");
                     self.warning = None;
                     self.foreground_restricted = true;
@@ -387,6 +477,7 @@ impl Interface {
                     match result {
                         Ok(text) => {
                             ctx.copy_text(text);
+                            self.show_copied(ctx);
                             self.notification = Some("Invitations copiées");
                         }
                         Err(error) => {
@@ -398,7 +489,7 @@ impl Interface {
                 #[cfg(target_os = "macos")]
                 Ok(Update::AccessibilityBlocked(blocked)) => self.accessibility_blocked = blocked,
                 Ok(Update::Failed(error)) => self.unavailable(error),
-                Err(TryRecvError::Disconnected) if self.available => {
+                Err(TryRecvError::Disconnected) if self.listener.is_available() => {
                     self.unavailable("Le service de détection est arrêté. Relancez l’utilitaire.");
                     break;
                 }
@@ -416,7 +507,7 @@ impl Interface {
                 self.form_error = None;
                 self.notification = Some("Configuration enregistrée");
                 self.foreground_restricted = false;
-                if self.running {
+                if self.listener.is_active() {
                     self.send(Command::Start(config));
                 }
             }
@@ -456,43 +547,44 @@ impl Interface {
             ui.add_space(4.0);
             ui.label(RichText::new(APP_TITLE).strong().size(17.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (glyph, text) = if !self.available {
+                let (glyph, text) = if !self.listener.is_available() {
                     (ICON_ERROR, "Service arrêté")
                 } else if self.pending {
                     (ICON_HOURGLASS, "Mise à jour…")
-                } else if self.running {
+                } else if self.listener.is_active() {
                     (ICON_PAUSE, "Mettre en pause")
                 } else {
                     (ICON_PLAY_ARROW, "Activer les raccourcis")
                 };
-                let button = if self.running {
+                let button = if self.listener.is_active() {
                     icon_button(glyph, text)
                 } else {
                     primary(glyph, text)
                 };
                 let response = ui.add_enabled(
-                    self.available
+                    self.listener.is_available()
                         && !self.pending
-                        && (self.running || (!self.accessibility_blocked && !self.dirty())),
+                        && (self.listener.is_active()
+                            || (!self.accessibility_blocked && !self.dirty())),
                     button.min_size(vec2(150.0, 36.0)),
                 );
                 let clicked = response.clicked();
-                if self.accessibility_blocked && !self.running {
+                if self.accessibility_blocked && !self.listener.is_active() {
                     response.on_disabled_hover_text(
                         "Autorisez l’accessibilité dans les Réglages Système.",
                     );
-                } else if self.dirty() && !self.running {
+                } else if self.dirty() && !self.listener.is_active() {
                     response
                         .on_disabled_hover_text("Enregistrez les modifications avant d’activer.");
                 }
                 if clicked {
-                    if self.running {
+                    if self.listener.is_active() {
                         self.send(Command::Stop);
                     } else {
                         self.activate_shortcuts();
                     }
                 }
-                let (state, color) = if self.running {
+                let (state, color) = if self.listener.is_active() {
                     ("ACTIVE", GREEN)
                 } else {
                     ("EN PAUSE", MUTED)
@@ -501,12 +593,6 @@ impl Interface {
                 ui.label(RichText::new(state).strong().color(color).size(11.0));
                 let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), egui::Sense::hover());
                 ui.painter().circle_filled(dot.center(), 3.0, color);
-                if let SoftwareUpdate::Available(update) = &self.software_update {
-                    let update = update.clone();
-                    if software_update_button(ui, &update) {
-                        self.install_software_update(ui.ctx(), update);
-                    }
-                }
             });
         });
     }
@@ -520,81 +606,7 @@ impl Interface {
             });
             title(ui, "Fenêtres Dofus", 24.0, TEXT);
             ui.add_space(8.0);
-            Frame::new()
-                .fill(CARD)
-                .stroke(Stroke::new(1.5_f32, GOLD))
-                .corner_radius(12)
-                .inner_margin(10)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(icon(ICON_GROUP, GOLD));
-                        eyebrow(ui, "CHEF DU GROUPE", GOLD);
-                    });
-                    ui.add_space(4.0);
-                    let selected = if self.draft.leader.is_empty() {
-                        "Première fenêtre disponible".to_owned()
-                    } else {
-                        self.draft.leader.clone()
-                    };
-                    ui.scope(|ui| {
-                        let style = ui.style_mut();
-                        style.spacing.button_padding = vec2(10.0, 9.0);
-                        style.visuals.widgets.inactive.bg_fill = BG;
-                        style.visuals.widgets.inactive.weak_bg_fill = BG;
-                        style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, GOLD);
-                        style.visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
-                        style.visuals.widgets.hovered.bg_fill = LINE;
-                        style.visuals.widgets.hovered.weak_bg_fill = LINE;
-                        style.visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
-                        style.visuals.widgets.active.corner_radius = CornerRadius::same(8);
-                        egui::ComboBox::from_id_salt("group_leader")
-                            .width(ui.available_width())
-                            .truncate()
-                            .selected_text(RichText::new(&selected).color(TEXT).strong())
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut self.draft.leader,
-                                    String::new(),
-                                    "Première fenêtre disponible",
-                                );
-                                for (_, title) in &self.windows {
-                                    let name = account_name(title);
-                                    ui.selectable_value(&mut self.draft.leader, name.to_owned(), name);
-                                }
-                                if !self.draft.leader.is_empty()
-                                    && !self.windows.iter().any(|(_, title)| account_name(title) == self.draft.leader)
-                                {
-                                    ui.label("Chef absent : la première fenêtre sera utilisée.");
-                                }
-                            })
-                            .response
-                            .on_hover_text(selected);
-                    });
-                    ui.add_space(6.0);
-                    let response = ui.add_enabled(
-                        self.available
-                            && !self.pending
-                            && !self.dirty()
-                            && self.form_error.is_none()
-                            && !self.accessibility_blocked
-                            && self.windows.len() >= 2,
-                        primary(ICON_GROUP_ADD, "Copier les invitations")
-                            .min_size(vec2(ui.available_width(), 42.0))
-                            .wrap(),
-                    );
-                    if response.clicked() {
-                        self.notification = None;
-                        match self.saved.compile() {
-                            Ok(config) => self.send(Command::PrepareInvitations(config)),
-                            Err(error) => self.form_error = Some(error),
-                        }
-                    }
-                    response.on_hover_text(
-                        "Copie les /invite pour les personnages ouverts, sauf le chef, et active sa fenêtre. Collez ensuite dans son tchat.",
-                    ).on_disabled_hover_text(
-                        "Enregistrez le choix du chef et ouvrez au moins deux fenêtres Dofus.",
-                    );
-                });
+            self.leader_panel(ui);
             ui.add_space(10.0);
             let count = self.windows.len();
             let summary = if self.accessibility_blocked {
@@ -626,35 +638,7 @@ impl Interface {
                         }
                     });
             }
-            let mut dropped = None;
-            for (index, (slot, window_title)) in self.windows.iter().enumerate() {
-                let card = ui.dnd_drag_source(egui::Id::new(("fenetre", slot)), index, |ui| {
-                    self.client_card(ui, *slot, window_title)
-                });
-                let response = card.response;
-                if let Some(from) = response.dnd_hover_payload::<usize>() {
-                    let pointer = ui.input(|input| input.pointer.interact_pos());
-                    let below = pointer.is_some_and(|pos| pos.y > response.rect.center().y);
-                    if *from != index {
-                        let y = if below {
-                            response.rect.bottom() + 2.0
-                        } else {
-                            response.rect.top() - 2.0
-                        };
-                        ui.painter().hline(
-                            response.rect.x_range(),
-                            y,
-                            Stroke::new(2.0_f32, GOLD),
-                        );
-                    }
-                    if response.dnd_release_payload::<usize>().is_some() {
-                        dropped = Some((*from, index + usize::from(below)));
-                    }
-                }
-            }
-            if let Some((from, insert_at)) = dropped {
-                self.reorder(from, insert_at);
-            }
+            self.client_cards(ui);
             ui.add_space(10.0);
             ui.label(
                 RichText::new(
@@ -664,6 +648,114 @@ impl Interface {
                     .color(MUTED),
             );
         });
+    }
+
+    fn leader_panel(&mut self, ui: &mut Ui) {
+        Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.5_f32, GOLD))
+        .corner_radius(12)
+        .inner_margin(10)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(icon(ICON_GROUP, GOLD));
+                eyebrow(ui, "CHEF DU GROUPE", GOLD);
+            });
+            ui.add_space(4.0);
+            let selected = if self.draft.leader.is_empty() {
+                "Première fenêtre disponible".to_owned()
+            } else {
+                self.draft.leader.clone()
+            };
+            ui.scope(|ui| {
+                let style = ui.style_mut();
+                style.spacing.button_padding = vec2(10.0, 9.0);
+                style.visuals.widgets.inactive.bg_fill = BG;
+                style.visuals.widgets.inactive.weak_bg_fill = BG;
+                style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, GOLD);
+                style.visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
+                style.visuals.widgets.hovered.bg_fill = LINE;
+                style.visuals.widgets.hovered.weak_bg_fill = LINE;
+                style.visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
+                style.visuals.widgets.active.corner_radius = CornerRadius::same(8);
+                egui::ComboBox::from_id_salt("group_leader")
+                    .width(ui.available_width())
+                    .truncate()
+                    .selected_text(RichText::new(&selected).color(TEXT).strong())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.draft.leader,
+                            String::new(),
+                            "Première fenêtre disponible",
+                        );
+                        for (_, title) in &self.windows {
+                            let name = account_name(title);
+                            ui.selectable_value(&mut self.draft.leader, name.to_owned(), name);
+                        }
+                        if !self.draft.leader.is_empty()
+                            && !self.windows.iter().any(|(_, title)| account_name(title) == self.draft.leader)
+                        {
+                            ui.label("Chef absent : la première fenêtre sera utilisée.");
+                        }
+                    })
+                    .response
+                    .on_hover_text(selected);
+            });
+            ui.add_space(6.0);
+            let response = ui.add_enabled(
+                self.listener.is_available()
+                    && !self.pending
+                    && !self.dirty()
+                    && self.form_error.is_none()
+                    && !self.accessibility_blocked
+                    && self.windows.len() >= 2,
+                primary(ICON_GROUP_ADD, "Copier les invitations")
+                    .min_size(vec2(ui.available_width(), 42.0))
+                    .wrap(),
+            );
+            if response.clicked() {
+                self.notification = None;
+                match self.saved.compile() {
+                    Ok(config) => self.send(Command::PrepareInvitations(config)),
+                    Err(error) => self.form_error = Some(error),
+                }
+            }
+            response.on_hover_text(
+                "Copie les /invite pour les personnages ouverts, sauf le chef, et active sa fenêtre. Collez ensuite dans son tchat.",
+            ).on_disabled_hover_text(
+                "Enregistrez le choix du chef et ouvrez au moins deux fenêtres Dofus.",
+            );
+        });
+    }
+
+    /// Cartes des fenêtres détectées, réordonnables par glisser-déposer.
+    fn client_cards(&mut self, ui: &mut Ui) {
+        let mut dropped = None;
+        for (index, (slot, window_title)) in self.windows.iter().enumerate() {
+            let card = ui.dnd_drag_source(ui.scope_id().with(("fenetre", slot)), index, |ui| {
+                self.client_card(ui, *slot, window_title);
+            });
+            let response = card.response;
+            if let Some(from) = response.dnd_hover_payload::<usize>() {
+                let pointer = ui.input(|input| input.pointer.interact_pos());
+                let below = pointer.is_some_and(|pos| pos.y > response.rect.center().y);
+                if *from != index {
+                    let y = if below {
+                        response.rect.bottom() + 2.0
+                    } else {
+                        response.rect.top() - 2.0
+                    };
+                    ui.painter()
+                        .hline(response.rect.x_range(), y, Stroke::new(2.0_f32, GOLD));
+                }
+                if response.dnd_release_payload::<usize>().is_some() {
+                    dropped = Some((*from, index + usize::from(below)));
+                }
+            }
+        }
+        if let Some((from, insert_at)) = dropped {
+            self.reorder(from, insert_at);
+        }
     }
 
     fn client_card(&self, ui: &mut Ui, slot: usize, window_title: &str) {
@@ -681,7 +773,7 @@ impl Interface {
                     let (badge, _) = ui.allocate_exact_size(vec2(40.0, 40.0), egui::Sense::hover());
                     ui.painter().rect_filled(badge, 8, BG);
                     if let Some(portrait) = portrait {
-                        let source_size = portrait.size_vec2();
+                        let source_size = portrait.resolution_vec2();
                         let scale = (badge.width() / source_size.x)
                             .min(badge.height() / source_size.y)
                             .min(1.0);
@@ -808,12 +900,12 @@ impl Interface {
                                 {
                                     self.capture = Some(Capture {
                                         target,
-                                        resume: self.running,
+                                        resume: self.listener.is_active(),
                                         error: None,
                                         #[cfg(windows)]
                                         keys: crate::platform::keyboard_state(),
                                     });
-                                    if self.running {
+                                    if self.listener.is_active() {
                                         self.send(Command::Stop);
                                     }
                                     ui.ctx().request_repaint();
@@ -838,7 +930,7 @@ impl Interface {
         let Some(capture) = self.capture.as_mut() else {
             return;
         };
-        let modal = egui::Modal::new(egui::Id::new("shortcut_capture")).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("shortcut_capture")).show(ctx, |ui| {
             ui.set_min_width(320.0);
             ui.heading(capture.target.label());
             ui.label(if self.pending {
@@ -905,7 +997,7 @@ impl Interface {
                 self.form_error = None;
             }
         }
-        if capture.resume && self.available {
+        if capture.resume && self.listener.is_available() {
             match self.saved.compile() {
                 Ok(config) => self.send(Command::Start(config)),
                 Err(error) => self.form_error = Some(error),
@@ -916,7 +1008,11 @@ impl Interface {
     }
 
     fn footer(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
+        const ROW_HEIGHT: f32 = 36.0;
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), ROW_HEIGHT),
+            Layout::left_to_right(Align::Center),
+            |ui| {
             let (text, color) = if self.dirty() {
                 ("Modifications non enregistrées", GOLD)
             } else if self.foreground_restricted {
@@ -928,7 +1024,7 @@ impl Interface {
             } else if let Some(text) = self.notification {
                 (text, GREEN)
             } else {
-                ("Configuration locale", MUTED)
+                (concat!("Version ", env!("CARGO_PKG_VERSION")), MUTED)
             };
             ui.label(RichText::new(text).size(13.0).color(color))
                 .on_hover_text(if self.foreground_restricted {
@@ -957,7 +1053,8 @@ impl Interface {
                     self.form_error = None;
                 }
             });
-        });
+            },
+        );
     }
 }
 
@@ -973,7 +1070,7 @@ impl Drop for Interface {
 }
 
 impl eframe::App for Interface {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         #[cfg(windows)]
         {
             while let Some(action) = self.tray.as_ref().and_then(tray::Tray::next_action) {
@@ -983,80 +1080,104 @@ impl eframe::App for Interface {
         }
         self.receive(ctx);
         self.receive_software_update();
-        if self.available {
+        if self.listener.is_available() {
             ctx.request_repaint_after(Duration::from_millis(if self.capture.is_some() {
                 10
             } else {
                 150
             }));
         }
-        self.render(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        self.render_ui(ui);
     }
 }
 
 impl Interface {
-    fn render(&mut self, ctx: &egui::Context) {
-        self.capture_shortcut(ctx);
-        egui::TopBottomPanel::top("header")
+    fn render_ui(&mut self, ui: &mut Ui) {
+        self.capture_shortcut(ui.ctx());
+        let ctx = ui.ctx().clone();
+        self.copied_snackbar(&ctx);
+        egui::Panel::top("header")
             .frame(
                 Frame::new()
                     .fill(PANEL)
                     .inner_margin(Margin::symmetric(22, 12)),
             )
-            .show(ctx, |ui| self.header(ui));
-        egui::TopBottomPanel::bottom("footer")
+            .show(ui, |ui| self.header(ui));
+        egui::Panel::bottom("footer")
             .frame(
                 Frame::new()
                     .fill(PANEL)
                     .inner_margin(Margin::symmetric(22, 10)),
             )
-            .show(ctx, |ui| self.footer(ui));
+            .show(ui, |ui| self.footer(ui));
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG))
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        Frame::new().inner_margin(Margin::same(20)).show(ui, |ui| {
-                            self.software_update_banner(ui);
-                            #[cfg(target_os = "macos")]
-                            if self.accessibility_blocked {
-                                if accessibility_warning(ui) {
-                                    self.warning =
-                                        crate::platform::open_accessibility_settings().err();
+                        Frame::new()
+                            .inner_margin(Margin::same(16)) // = GAP
+                            .show(ui, |ui| {
+                                let top = ui.cursor().min.y;
+                                let gap = GAP - ui.spacing().item_spacing.y;
+                                let separate = |ui: &mut Ui| {
+                                    if ui.cursor().min.y > top {
+                                        ui.add_space(gap);
+                                    }
+                                };
+                                self.software_update_banner(ui);
+                                #[cfg(target_os = "macos")]
+                                if self.accessibility_blocked {
+                                    separate(ui);
+                                    if accessibility_warning(ui) {
+                                        self.warning =
+                                            crate::platform::open_accessibility_settings().err();
+                                    }
                                 }
-                            }
-                            for message in [&self.warning, &self.form_error].into_iter().flatten() {
-                                ui.add_space(8.0);
-                                warning_frame().show(ui, |ui| {
-                                    ui.horizontal(|ui| warning_text(ui, message));
+                                for message in
+                                    [&self.warning, &self.form_error].into_iter().flatten()
+                                {
+                                    separate(ui);
+                                    warning_frame().show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.horizontal(|ui| warning_text(ui, message));
+                                    });
+                                }
+                                separate(ui);
+                                let width = ui.available_width();
+                                let left = (width * 0.3).max(204.0);
+                                ui.horizontal_top(|ui| {
+                                    ui.allocate_ui_with_layout(
+                                        vec2(left, 0.0),
+                                        Layout::top_down(Align::Min),
+                                        |ui| {
+                                            ui.set_width(left);
+                                            self.clients(ui);
+                                        },
+                                    );
+                                    ui.add_space(GAP - ui.spacing().item_spacing.x);
+                                    let right = width - left - GAP;
+                                    ui.allocate_ui_with_layout(
+                                        vec2(right, 0.0),
+                                        Layout::top_down(Align::Min),
+                                        |ui| {
+                                            ui.set_width(right);
+                                            self.shortcuts(ui);
+                                        },
+                                    );
                                 });
-                            }
-                            ui.add_space(12.0);
-                            let width = ui.available_width();
-                            let left = (width * 0.3).max(204.0);
-                            ui.horizontal_top(|ui| {
-                                ui.allocate_ui_with_layout(
-                                    vec2(left, 0.0),
-                                    Layout::top_down(Align::Min),
-                                    |ui| {
-                                        ui.set_width(left);
-                                        self.clients(ui);
-                                    },
-                                );
-                                let right = width - left - ui.spacing().item_spacing.x;
-                                ui.allocate_ui_with_layout(
-                                    vec2(right, 0.0),
-                                    Layout::top_down(Align::Min),
-                                    |ui| {
-                                        ui.set_width(right);
-                                        self.shortcuts(ui);
-                                    },
-                                );
                             });
-                        });
                     });
             });
+    }
+
+    #[cfg(test)]
+    fn render(&mut self, ctx: &egui::Context) {
+        ctx.root_ui(|ui| self.render_ui(ui));
     }
 }
 
@@ -1076,7 +1197,6 @@ fn warning_text(ui: &mut Ui, message: &str) {
 #[cfg(target_os = "macos")]
 fn accessibility_warning(ui: &mut Ui) -> bool {
     const BUTTON_HEIGHT: f32 = 36.0;
-    ui.add_space(8.0);
     warning_frame()
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -1148,24 +1268,68 @@ fn move_item<T>(items: &mut Vec<T>, from: usize, insert_at: usize) -> bool {
     true
 }
 
-fn icon(glyph: &'static str, color: Color) -> RichText {
+fn icon(glyph: egui_material_icons::MaterialIcon, color: Color) -> RichText {
     egui_material_icons::icon_text(glyph)
         .size(16.0)
         .color(color)
 }
 
-fn software_update_button(ui: &mut Ui, update: &crate::updater::Available) -> bool {
-    let label = format!("Télécharger et installer la version {}", update.version);
-    ui.add(Button::new(icon(ICON_SYSTEM_UPDATE_ALT, GOLD)).frame(false))
-        .on_hover_text(label)
-        .clicked()
+fn software_update_card(ui: &mut Ui, update: &crate::updater::Available) -> bool {
+    const BUTTON_HEIGHT: f32 = 36.0;
+    Frame::new()
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0_f32, LINE))
+        .inner_margin(12)
+        .corner_radius(10)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let row =
+                Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), BUTTON_HEIGHT));
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(row)
+                    .layout(Layout::right_to_left(Align::Center)),
+                |ui| {
+                    let clicked = ui
+                        .add(
+                            icon_button(ICON_SYSTEM_UPDATE_ALT, "Mettre à jour")
+                                .min_size(vec2(140.0, BUTTON_HEIGHT)),
+                        )
+                        .on_hover_text(format!(
+                            "Télécharger et installer la version {}",
+                            update.version
+                        ))
+                        .clicked();
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), BUTTON_HEIGHT),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(icon(ICON_INFO, MUTED));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "Une nouvelle version de Dofunities ({}) est disponible.",
+                                        update.version
+                                    ))
+                                    .color(TEXT),
+                                )
+                                .wrap(),
+                            );
+                        },
+                    );
+                    clicked
+                },
+            )
+            .inner
+        })
+        .inner
 }
 
-fn icon_button(glyph: &'static str, text: &str) -> Button<'static> {
+fn icon_button(glyph: egui_material_icons::MaterialIcon, text: &str) -> Button<'static> {
     Button::new((icon(glyph, MUTED), RichText::new(text)))
 }
 
-fn primary(glyph: &'static str, text: &str) -> Button<'static> {
+fn primary(glyph: egui_material_icons::MaterialIcon, text: &str) -> Button<'static> {
     Button::new((icon(glyph, INK), RichText::new(text).color(INK).strong()))
         .fill(GOLD)
         .corner_radius(8)
@@ -1210,36 +1374,43 @@ fn plural(count: usize) -> &'static str {
 }
 
 fn set_theme(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Dark);
     let mut fonts = egui::FontDefinitions::default();
-    #[cfg(target_os = "macos")]
-    let serif = std::fs::read("/System/Library/Fonts/Supplemental/Georgia.ttf").ok();
-    #[cfg(windows)]
-    let serif = std::env::var_os("WINDIR")
-        .and_then(|dir| std::fs::read(PathBuf::from(dir).join("Fonts/georgia.ttf")).ok());
-    let mut headings = fonts.families[&FontFamily::Proportional].clone();
-    if let Some(serif) = serif {
-        fonts
-            .font_data
-            .insert("georgia".into(), FontData::from_owned(serif).into());
-        headings.insert(0, "georgia".into());
-    }
+    let font = |bytes: &'static [u8], weight: f32| {
+        let mut data = FontData::from_static(bytes);
+        data.tweak.coords = egui::epaint::text::VariationCoords::new([(b"wght", weight)]);
+        std::sync::Arc::new(data)
+    };
+    fonts.font_data.insert(
+        "inter".into(),
+        font(include_bytes!("../assets/fonts/Inter.ttf"), 400.0),
+    );
+    fonts.font_data.insert(
+        "manrope".into(),
+        font(include_bytes!("../assets/fonts/Manrope.ttf"), 700.0),
+    );
+    let mut body = fonts.families[&FontFamily::Proportional].clone();
+    let mut headings = body.clone();
+    body.insert(0, "inter".into());
+    headings.insert(0, "manrope".into());
+    fonts.families.insert(FontFamily::Proportional, body);
     fonts
         .families
         .insert(FontFamily::Name("heading".into()), headings);
     ctx.set_fonts(fonts);
     egui_material_icons::initialize(ctx);
-    let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = Vec2::new(12.0, 6.0);
-    style.visuals = egui::Visuals::dark();
-    style.visuals.override_text_color = Some(TEXT);
-    style.visuals.extreme_bg_color = BG;
-    style.visuals.widgets.inactive.bg_fill = CARD;
-    style.visuals.widgets.inactive.weak_bg_fill = CARD;
-    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, LINE);
-    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, GREEN);
-    style.visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, GOLD);
-    style.visuals.selection.bg_fill = LINE;
-    ctx.set_style(style);
+    ctx.global_style_mut(|style| {
+        style.spacing.item_spacing = Vec2::new(12.0, 6.0);
+        style.visuals = egui::Visuals::dark();
+        style.visuals.override_text_color = Some(TEXT);
+        style.visuals.extreme_bg_color = BG;
+        style.visuals.widgets.inactive.bg_fill = CARD;
+        style.visuals.widgets.inactive.weak_bg_fill = CARD;
+        style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, LINE);
+        style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, GREEN);
+        style.visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, GOLD);
+        style.visuals.selection.bg_fill = LINE;
+    });
 }
 
 #[cfg(test)]
@@ -1286,14 +1457,14 @@ mod tests {
             first_run: false,
             form_error: None,
             notification: None,
+            copied_until: None,
             foreground_restricted: false,
             warning: None,
             accessibility_blocked: false,
             commands,
             updates,
             worker: None,
-            available: true,
-            running: false,
+            listener: ListenerState::Paused,
             pending: false,
             scanned: true,
             windows: vec![(1, "Exemple-Doku - Sadida - 3.8.4.9 - Release".into())],
@@ -1306,9 +1477,41 @@ mod tests {
             #[cfg(windows)]
             quitting: false,
             #[cfg(windows)]
-            _instance: None,
+            instance_guard: None,
         };
         (interface, command_rx)
+    }
+
+    struct TestOutput(Option<egui::FullOutput>);
+
+    impl TestOutput {
+        fn new(output: egui::FullOutput) -> Self {
+            Self(Some(output))
+        }
+    }
+
+    impl std::ops::Deref for TestOutput {
+        type Target = egui::FullOutput;
+
+        fn deref(&self) -> &Self::Target {
+            self.0.as_ref().expect("test output is present")
+        }
+    }
+
+    impl Drop for TestOutput {
+        fn drop(&mut self) {
+            if let Some(output) = self.0.take() {
+                output.drop_without_applying_deltas();
+            }
+        }
+    }
+
+    fn run_frame(
+        ctx: &egui::Context,
+        input: egui::RawInput,
+        run: impl FnMut(&egui::Context),
+    ) -> TestOutput {
+        TestOutput::new(ctx.run_pass(input, run))
     }
 
     fn bounds(output: &egui::FullOutput, label: &str) -> Option<Rect> {
@@ -1319,12 +1522,13 @@ mod tests {
     }
 
     #[test]
-    fn update_icon_appears_only_when_an_update_is_available() {
+    fn update_card_appears_only_when_an_update_is_available() {
         let ctx = egui::Context::default();
         let (mut ui, _) = test_interface(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(760.0, 540.0));
         let frame = |ui: &mut Interface| {
-            ctx.run(
+            run_frame(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(screen),
                     ..Default::default()
@@ -1333,9 +1537,9 @@ mod tests {
             )
         };
 
-        assert!(bounds(&frame(&mut ui), ICON_SYSTEM_UPDATE_ALT).is_none());
+        assert!(bounds(&frame(&mut ui), ICON_SYSTEM_UPDATE_ALT.codepoint).is_none());
         ui.software_update = SoftwareUpdate::Checking;
-        assert!(bounds(&frame(&mut ui), ICON_SYSTEM_UPDATE_ALT).is_none());
+        assert!(bounds(&frame(&mut ui), ICON_SYSTEM_UPDATE_ALT.codepoint).is_none());
 
         let (tx, rx) = mpsc::channel();
         ui.software_update_rx = Some(rx);
@@ -1344,14 +1548,22 @@ mod tests {
         ui.receive_software_update();
         assert!(matches!(ui.software_update, SoftwareUpdate::Unavailable));
         let output = frame(&mut ui);
-        assert!(bounds(&output, ICON_SYSTEM_UPDATE_ALT).is_none());
+        assert!(bounds(&output, ICON_SYSTEM_UPDATE_ALT.codepoint).is_none());
         assert!(bounds(&output, "Mise à jour : Dépôt inaccessible").is_none());
 
         ui.software_update = SoftwareUpdate::Available(crate::updater::Available::for_test());
         let output = frame(&mut ui);
-        let icon = bounds(&output, ICON_SYSTEM_UPDATE_ALT).expect("icône de mise à jour");
-        assert!(screen.contains_rect(icon));
-        assert!(icon.bottom() < 65.0);
+        let message = bounds(
+            &output,
+            "Une nouvelle version de Dofunities (1.2.3) est disponible.",
+        )
+        .expect("message de mise à jour");
+        let button = bounds(&output, "Mettre à jour").expect("bouton de mise à jour");
+        let cards = bounds(&output, "01  /  GROUPE").expect("carte des fenêtres");
+        assert!(screen.contains_rect(button));
+        assert!(message.top() > 65.0);
+        assert!(button.left() > message.right());
+        assert!(button.bottom() < cards.top());
 
         ui.software_update = SoftwareUpdate::Installing;
         let (tx, rx) = mpsc::channel();
@@ -1363,34 +1575,55 @@ mod tests {
         ui.receive_software_update();
         assert!(matches!(ui.software_update, SoftwareUpdate::Failed(_)));
         let output = frame(&mut ui);
-        assert!(bounds(&output, ICON_SYSTEM_UPDATE_ALT).is_none());
+        assert!(bounds(&output, ICON_SYSTEM_UPDATE_ALT.codepoint).is_none());
         assert!(bounds(&output, "Mise à jour : Échec du téléchargement").is_some());
     }
 
     #[test]
-    fn update_icon_can_be_clicked_to_install() {
+    fn footer_version_is_vertically_centered_with_buttons() {
+        let ctx = egui::Context::default();
+        let (mut ui, _) = test_interface(&ctx);
+        let output = run_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(760.0, 540.0))),
+                ..Default::default()
+            },
+            |ctx| ui.render(ctx),
+        );
+        let version = bounds(&output, concat!("Version ", env!("CARGO_PKG_VERSION")))
+            .expect("numéro de version");
+        let save = bounds(&output, "Enregistrer").expect("bouton Enregistrer");
+        assert!((version.center().y - save.center().y).abs() < 2.0);
+    }
+
+    #[test]
+    fn update_card_button_installs_the_update() {
         let ctx = egui::Context::default();
         set_theme(&ctx);
         let update = crate::updater::Available::for_test();
         let frame = |events| {
             let mut clicked = false;
-            let output = ctx.run(
+            let output = run_frame(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(760.0, 540.0))),
                     events,
                     ..Default::default()
                 },
                 |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        clicked = software_update_button(ui, &update);
+                    ctx.root_ui(|ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            clicked = software_update_card(ui, &update);
+                        });
                     });
                 },
             );
             (output, clicked)
         };
         let (output, _) = frame(vec![]);
-        let pos = bounds(&output, ICON_SYSTEM_UPDATE_ALT)
-            .expect("icône de mise à jour")
+        let pos = bounds(&output, "Mettre à jour")
+            .expect("bouton de mise à jour")
             .center();
         let button = |pressed| egui::Event::PointerButton {
             pos,
@@ -1434,7 +1667,7 @@ mod tests {
         ui.start_on_launch();
         assert!(commands.try_recv().is_err());
         assert!(!ui.path.exists());
-        assert!(!ui.running);
+        assert!(!ui.listener.is_active());
 
         ui.activate_shortcuts();
         assert!(matches!(commands.try_recv(), Ok(Command::Start(_))));
@@ -1469,9 +1702,10 @@ mod tests {
         let (mut ui, commands) = test_interface(&ctx);
         let (updates, receiver) = mpsc::channel();
         ui.updates = receiver;
-        ui.running = true;
+        ui.listener = ListenerState::Active;
         let frame = |ui: &mut Interface, events| {
-            ctx.run(
+            run_frame(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1080.0, 770.0))),
                     events,
@@ -1495,7 +1729,7 @@ mod tests {
 
         updates.send(Update::Running(false)).unwrap();
         ui.receive(&ctx);
-        assert!(!ui.running);
+        assert!(!ui.listener.is_active());
         assert!(!ui.pending);
         assert!(bounds(&frame(&mut ui, vec![]), "Activer les raccourcis").is_some());
     }
@@ -1520,7 +1754,8 @@ mod tests {
             keys: [false; 256],
         });
         let frame = |ui: &mut Interface, events| {
-            let _ = ctx.run(
+            let _ = run_frame(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1080.0, 770.0))),
                     focused: false,
@@ -1570,17 +1805,31 @@ mod tests {
                 "/invite CharacterTwo; /invite CharacterThree".into(),
             )))
             .unwrap();
-        let output = ctx.run(egui::RawInput::default(), |ctx| ui.receive(ctx));
+        let output = run_frame(&ctx, egui::RawInput::default(), |ctx| ui.receive(ctx));
         assert!(!ui.pending);
         assert!(output.platform_output.commands.iter().any(|command| matches!(
             command, egui::OutputCommand::CopyText(text) if text == "/invite CharacterTwo; /invite CharacterThree"
         )));
+        drop(output);
+        let at = |time| egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(760.0, 540.0))),
+            ..Default::default()
+        };
+        let shown = run_frame(&ctx, at(1.0), |ctx| ui.render(ctx));
+        assert!(bounds(&shown, PASTE_INSTRUCTION).is_some());
+        drop(shown);
+        let hidden = run_frame(&ctx, at(1.0 + COPIED_SNACKBAR_SECONDS + 0.1), |ctx| {
+            ui.render(ctx);
+        });
+        assert!(bounds(&hidden, PASTE_INSTRUCTION).is_none());
+        drop(hidden);
 
         ui.pending = true;
         updates
             .send(Update::Invitations(Err("Activation refusée".into())))
             .unwrap();
-        let output = ctx.run(egui::RawInput::default(), |ctx| ui.receive(ctx));
+        let output = run_frame(&ctx, egui::RawInput::default(), |ctx| ui.receive(ctx));
         assert!(!ui.pending);
         assert_eq!(ui.warning.as_deref(), Some("Activation refusée"));
         assert!(ui.notification.is_none());
@@ -1602,7 +1851,7 @@ mod tests {
         ui.updates = receiver;
         ui.pending = true;
         updates.send(Update::ForegroundRestricted).unwrap();
-        let output = ctx.run(egui::RawInput::default(), |ctx| ui.receive(ctx));
+        let output = run_frame(&ctx, egui::RawInput::default(), |ctx| ui.receive(ctx));
         assert!(!ui.pending);
         assert!(ui.foreground_restricted);
         assert!(ui.warning.is_none());
@@ -1617,7 +1866,7 @@ mod tests {
         updates
             .send(Update::Warning("La fenêtre n’est plus disponible.".into()))
             .unwrap();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| ui.receive(ctx));
+        let _ = run_frame(&ctx, egui::RawInput::default(), |ctx| ui.receive(ctx));
         assert!(!ui.foreground_restricted);
         assert_eq!(
             ui.warning.as_deref(),
@@ -1638,7 +1887,7 @@ mod tests {
                 "/invite CharacterTwo; /invite CharacterThree".into(),
             ))
             .unwrap();
-        let output = ctx.run(egui::RawInput::default(), |ctx| ui.receive(ctx));
+        let output = run_frame(&ctx, egui::RawInput::default(), |ctx| ui.receive(ctx));
         assert!(!ui.pending);
         assert!(ui.foreground_restricted);
         assert!(ui.warning.is_none());
@@ -1657,7 +1906,8 @@ mod tests {
         ui.windows
             .push((2, "Chef - Crâ - 3.8.4.9 - Release".into()));
         let frame = |ui: &mut Interface, events| {
-            ctx.run(
+            run_frame(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1080.0, 770.0))),
                     events,
@@ -1681,7 +1931,7 @@ mod tests {
             _ => panic!("la préparation des invitations n’a pas été demandée"),
         }
         assert!(ui.pending);
-        assert!(!ui.running);
+        assert!(!ui.listener.is_active());
     }
 
     #[test]
@@ -1690,9 +1940,10 @@ mod tests {
         let (mut ui, commands) = test_interface(&ctx);
         ui.draft.keyboard.next = "Alt+F1".into();
         ui.saved = ui.draft.clone();
-        ui.running = true;
+        ui.listener = ListenerState::Active;
         let frame = |ui: &mut Interface, events| {
-            ctx.run(
+            run_frame(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1080.0, 770.0))),
                     events,
@@ -1724,7 +1975,7 @@ mod tests {
         assert_eq!(ui.draft, ui.saved);
         frame(&mut ui, vec![shortcut(false)]);
         ui.pending = false;
-        ui.running = false;
+        ui.listener = ListenerState::Paused;
         frame(&mut ui, vec![shortcut(true)]);
         assert_eq!(ui.draft.keyboard.next, "Shift+Down");
         assert!(ui.capture.is_none());
@@ -1741,7 +1992,8 @@ mod tests {
         let ctx = egui::Context::default();
         let (mut ui, _commands) = test_interface(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(760.0, 540.0));
-        let output = ctx.run(
+        let output = run_frame(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(screen),
                 ..Default::default()
@@ -1774,7 +2026,7 @@ mod tests {
         assert!(bounds(&output, "Bascule de fenêtres").is_none());
         let sadida_portrait = ui.portraits.for_class("Sadida").unwrap();
         let sadida = sadida_portrait.id();
-        let source_size = sadida_portrait.size_vec2();
+        let source_size = sadida_portrait.resolution_vec2();
         assert!(
             output.shapes.iter().any(|entry| matches!(
                 &entry.shape,
@@ -1790,7 +2042,8 @@ mod tests {
         {
             assert!(bounds(&output, "Ouvrir Accessibilité").is_none());
             ui.accessibility_blocked = true;
-            let blocked = ctx.run(
+            let blocked = run_frame(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(screen),
                     ..Default::default()

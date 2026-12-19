@@ -4,6 +4,7 @@ use crate::slots::{reconcile, reorder, target};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::io::{self, Error};
 use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
@@ -19,18 +20,31 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
     UnregisterHotKey, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow, GetMessageW,
+    GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    HC_ACTION, HHOOK, IsHungAppWindow, IsIconic, IsWindowVisible, KillTimer, LLMHF_INJECTED, MSG,
+    MSLLHOOKSTRUCT, PostThreadMessageW, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindowAsync,
+    UnhookWindowsHookEx, WH_MOUSE_LL, WM_APP, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WS_EX_TOOLWINDOW, WindowFromPoint,
+};
 
 const MOUSE_SHORTCUT: u32 = WM_APP + 1;
 
 pub fn windows_key_down() -> bool {
+    // SAFETY: GetAsyncKeyState has no pointer arguments and accepts any virtual-key code.
     let down = |key| unsafe { GetAsyncKeyState(i32::from(key)) < 0 };
     down(VK_LWIN) || down(VK_RWIN)
 }
 
 pub fn keyboard_state() -> [bool; 256] {
-    // SAFETY: GetAsyncKeyState accepts every virtual-key value in this range.
-    std::array::from_fn(|key| unsafe { GetAsyncKeyState(key as i32) < 0 })
+    std::array::from_fn(|key| {
+        let key = i32::try_from(key).unwrap_or_default();
+        // SAFETY: GetAsyncKeyState has no pointer arguments and accepts every value in 0..256.
+        unsafe { GetAsyncKeyState(key) < 0 }
+    })
 }
 
 pub fn capture_keyboard(previous: &mut [bool; 256]) -> Option<String> {
@@ -54,7 +68,7 @@ pub fn capture_keyboard(previous: &mut [bool; 256]) -> Option<String> {
             text.push_str(label);
         }
     }
-    text.push_str(&format!("VK{key:02X}"));
+    let _ = write!(text, "VK{key:02X}");
     Some(text)
 }
 
@@ -81,7 +95,9 @@ fn scan_windows(executables: &[String]) -> io::Result<Vec<Window>> {
         processes: HashMap::new(),
         windows: Vec::new(),
     };
-    if unsafe { EnumWindows(Some(visit_window), (&mut scan as *mut Scan<'_>) as LPARAM) } == 0 {
+    // SAFETY: EnumWindows calls `visit_window` synchronously, so `scan` outlives every use of
+    // the pointer, and no other reference to `scan` exists during enumeration.
+    if unsafe { EnumWindows(Some(visit_window), std::ptr::from_mut(&mut scan) as LPARAM) } == 0 {
         return Err(Error::last_os_error());
     }
     scan.windows
@@ -90,17 +106,20 @@ fn scan_windows(executables: &[String]) -> io::Result<Vec<Window>> {
 }
 
 unsafe extern "system" fn visit_window(hwnd: HWND, data: LPARAM) -> i32 {
+    // SAFETY: `data` is the exclusive `&mut Scan` passed by `scan_windows` for this call.
     let scan = unsafe { &mut *(data as *mut Scan<'_>) };
+    // SAFETY: `hwnd` comes from EnumWindows; these queries tolerate stale handles.
     if unsafe {
         IsWindowVisible(hwnd) == 0
             || !GetWindow(hwnd, GW_OWNER).is_null()
-            || GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0
+            || GetWindowLongW(hwnd, GWL_EXSTYLE).cast_unsigned() & WS_EX_TOOLWINDOW != 0
     } {
         return 1;
     }
 
     let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    // SAFETY: `pid` is a valid, writable u32 for the duration of the call.
+    unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
     if pid == 0
         || !*scan.processes.entry(pid).or_insert_with(|| {
             process_executable(pid).is_some_and(|exe| {
@@ -113,30 +132,41 @@ unsafe extern "system" fn visit_window(hwnd: HWND, data: LPARAM) -> i32 {
         return 1;
     }
 
-    let mut text = vec![0u16; 1 + unsafe { GetWindowTextLengthW(hwnd) } as usize];
-    let len = unsafe { GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32) };
-    if len > 0 {
+    // SAFETY: `hwnd` comes from EnumWindows; the call has no pointer arguments.
+    let length = unsafe { GetWindowTextLengthW(hwnd) };
+    let mut text = vec![0u16; 1 + usize::try_from(length).unwrap_or_default()];
+    let capacity = i32::try_from(text.len()).unwrap_or(i32::MAX);
+    // SAFETY: `text` is writable for `capacity` UTF-16 units, including the terminator.
+    let len = unsafe { GetWindowTextW(hwnd, text.as_mut_ptr(), capacity) };
+    if let Some(title) = usize::try_from(len)
+        .ok()
+        .filter(|&len| len > 0)
+        .and_then(|len| text.get(..len))
+    {
         scan.windows.push(Window {
             id: WindowId { hwnd, pid },
-            title: String::from_utf16_lossy(&text[..len as usize]),
+            title: String::from_utf16_lossy(title),
         });
     }
     1
 }
 
 fn process_executable(pid: u32) -> Option<String> {
+    // SAFETY: OpenProcess has no pointer arguments; a null result is handled below.
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if process.is_null() {
         return None;
     }
     let mut path = vec![0u16; 32_768];
-    let mut len = path.len() as u32;
-    let ok = unsafe { QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len) };
+    let mut len = u32::try_from(path.len()).unwrap_or(u32::MAX);
+    // SAFETY: `process` is open, `path` is writable for `len` units and `len` is writable.
+    let ok = unsafe { QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &raw mut len) };
+    // SAFETY: `process` was opened above and is closed exactly once.
     unsafe { CloseHandle(process) };
     if ok == 0 {
         return None;
     }
-    let path = OsString::from_wide(&path[..len as usize]);
+    let path = OsString::from_wide(path.get(..usize::try_from(len).ok()?)?);
     Some(Path::new(&path).file_name()?.to_str()?.to_owned())
 }
 
@@ -171,6 +201,7 @@ impl Clients {
     }
 
     fn activate(&self, action: Action) -> Result<Activation, String> {
+        // SAFETY: GetForegroundWindow has no arguments.
         let current = unsafe { GetForegroundWindow() };
         let current = self
             .slots
@@ -186,9 +217,11 @@ impl Clients {
                 _ => "Aucune fenêtre Dofus à activer.".into(),
             });
         };
+        // SAFETY: the handle may be stale, which these calls report through their return values;
+        // `pid` is a valid, writable u32.
         unsafe {
             let mut pid = 0;
-            GetWindowThreadProcessId(window.hwnd, &mut pid);
+            GetWindowThreadProcessId(window.hwnd, &raw mut pid);
             if pid != window.pid {
                 return Err("La fenêtre Dofus n’est plus disponible.".into());
             }
@@ -212,18 +245,21 @@ impl Clients {
             .slots
             .iter()
             .flatten()
+            // SAFETY: stale handles are rejected by the pid check; `pid` is writable.
             .filter(|window| unsafe {
                 let mut pid = 0;
-                GetWindowThreadProcessId(window.hwnd, &mut pid);
+                GetWindowThreadProcessId(window.hwnd, &raw mut pid);
                 // Un appel synchrone bloquerait sur une fenêtre figée.
                 pid == window.pid && IsHungAppWindow(window.hwnd) == 0
             })
             .collect();
         for pair in windows.windows(2) {
+            let [above, below] = pair else { continue };
+            // SAFETY: both handles were validated above; SetWindowPos fails safely if one closed.
             let ok = unsafe {
                 SetWindowPos(
-                    pair[1].hwnd,
-                    pair[0].hwnd,
+                    below.hwnd,
+                    above.hwnd,
                     0,
                     0,
                     0,
@@ -304,26 +340,30 @@ fn mouse_event(message: u32, data: u32) -> Option<(Mouse, u8, bool)> {
 }
 
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 {
+    if u32::try_from(code) == Ok(HC_ACTION) {
+        // SAFETY: for HC_ACTION, a WH_MOUSE_LL hook receives a valid MSLLHOOKSTRUCT in `lparam`.
         let event = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
         if event.flags & LLMHF_INJECTED == 0
-            && let Some((button, bit, released)) = mouse_event(wparam as u32, event.mouseData)
+            && let Some((button, bit, released)) = u32::try_from(wparam)
+                .ok()
+                .and_then(|message| mouse_event(message, event.mouseData))
         {
-            let over_own_window = if !released {
+            let over_own_window = if released {
+                false
+            } else {
                 // SAFETY: The hook provides a screen point and `pid` is valid for output.
                 unsafe {
                     let window = WindowFromPoint(event.pt);
                     let mut pid = 0;
                     if !window.is_null() {
-                        GetWindowThreadProcessId(window, &mut pid);
+                        GetWindowThreadProcessId(window, &raw mut pid);
                     }
                     pid != 0 && pid == GetCurrentProcessId()
                 }
-            } else {
-                false
             };
             let swallowed = MOUSE_STATE.with(|state| {
                 let mut state = state.borrow_mut();
+                // SAFETY: GetAsyncKeyState has no pointer arguments.
                 let down = |key| unsafe { GetAsyncKeyState(i32::from(key)) < 0 };
                 let modifiers = Modifiers {
                     alt: down(VK_MENU),
@@ -350,6 +390,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
             }
         }
     }
+    // SAFETY: forwards the unchanged hook arguments, as the hook chain requires.
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
 }
 
@@ -378,7 +419,10 @@ impl Listener {
                             flags |= flag;
                         }
                     }
-                    let id = index as i32 + 1;
+                    let id = i32::try_from(index + 1)
+                        .map_err(|_| "Trop de raccourcis clavier.".to_owned())?;
+                    // SAFETY: no pointer arguments; the hotkey is owned by this thread's queue
+                    // and unregistered in `Listener::drop`.
                     if unsafe { RegisterHotKey(null_mut(), id, flags, key) } == 0 {
                         return Err(format!(
                             "Impossible d’enregistrer {shortcut:?} : {}",
@@ -398,8 +442,9 @@ impl Listener {
                 *state.borrow_mut() = MouseState {
                     bindings: mouse,
                     swallowed: 0,
-                }
+                };
             });
+            // SAFETY: a null name returns the current executable's module handle.
             let module = unsafe { GetModuleHandleW(null()) };
             if module.is_null() {
                 return Err(format!(
@@ -407,6 +452,8 @@ impl Listener {
                     Error::last_os_error()
                 ));
             }
+            // SAFETY: `mouse_hook` matches HOOKPROC and lives for the whole program; the hook is
+            // removed in `Listener::drop`.
             listener.hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), module, 0) };
             if listener.hook.is_null() {
                 return Err(format!(
@@ -422,6 +469,8 @@ impl Listener {
 
 impl Drop for Listener {
     fn drop(&mut self) {
+        // SAFETY: the hook and hotkeys were registered by `Listener::start` on this thread and
+        // are released exactly once here.
         unsafe {
             if !self.hook.is_null() {
                 UnhookWindowsHookEx(self.hook);
@@ -437,6 +486,7 @@ struct Timer(usize);
 
 impl Drop for Timer {
     fn drop(&mut self) {
+        // SAFETY: the timer id comes from SetTimer on this thread and is killed exactly once.
         unsafe { KillTimer(null_mut(), self.0) };
     }
 }
@@ -459,10 +509,78 @@ fn own_window_has_focus() -> bool {
         let window = GetForegroundWindow();
         let mut pid = 0;
         if !window.is_null() {
-            GetWindowThreadProcessId(window, &mut pid);
+            GetWindowThreadProcessId(window, &raw mut pid);
         }
         pid != 0 && pid == GetCurrentProcessId()
     }
+}
+
+#[derive(PartialEq, Eq)]
+enum Flow {
+    Continue,
+    Quit,
+}
+
+/// Applies one GUI command on the message-loop thread, which owns the hotkeys and hooks.
+fn handle_command(
+    command: Command,
+    config: &mut Config,
+    listener: &mut Option<Listener>,
+    clients: &mut Clients,
+    mode: Mode<'_>,
+) -> Flow {
+    match command {
+        Command::Start(next) => {
+            drop(listener.take());
+            *config = next;
+            match Listener::start(config) {
+                Ok(active) => {
+                    *listener = Some(active);
+                    mode.publish(Update::Running(true));
+                }
+                Err(error) => {
+                    mode.publish(Update::Running(false));
+                    mode.warning(error);
+                }
+            }
+        }
+        Command::Stop => {
+            drop(listener.take());
+            mode.publish(Update::Running(false));
+        }
+        Command::Reorder(order) => {
+            reorder(&mut clients.slots, &order);
+            if let Err(error) = clients.refresh(config, mode, true) {
+                mode.warning(format!("Détection des fenêtres : {error}"));
+            } else if let Err(error) = clients.stack() {
+                mode.warning(error);
+            }
+        }
+        Command::PrepareInvitations(invite_config) => {
+            let result = clients
+                .refresh(&invite_config, mode, false)
+                .map_err(|error| format!("Détection des fenêtres : {error}"))
+                .and_then(|()| {
+                    let (slot, text) = crate::window_title::invitation_commands(
+                        &clients.shown,
+                        &invite_config.leader,
+                    )?;
+                    let activation = clients.activate(Action::Slot(slot))?;
+                    Ok((activation, text))
+                });
+            match result {
+                Ok((Activation::Activated, text)) => {
+                    mode.publish(Update::Invitations(Ok(text)));
+                }
+                Ok((Activation::Restricted, text)) => {
+                    mode.publish(Update::InvitationsNeedFocus(text));
+                }
+                Err(error) => mode.publish(Update::Invitations(Err(error))),
+            }
+        }
+        Command::Quit => return Flow::Quit,
+    }
+    Flow::Continue
 }
 
 pub fn run(mut config: Config, mode: Mode<'_>) -> Result<(), String> {
@@ -481,6 +599,7 @@ pub fn run(mut config: Config, mode: Mode<'_>) -> Result<(), String> {
     } else {
         None
     };
+    // SAFETY: a thread timer without callback; it is released by `Timer::drop`.
     let timer = unsafe { SetTimer(null_mut(), 0, 100, None) };
     if timer == 0 {
         return Err("Impossible de démarrer la détection périodique.".into());
@@ -489,7 +608,8 @@ pub fn run(mut config: Config, mode: Mode<'_>) -> Result<(), String> {
     let mut last_scan = Instant::now();
     let mut message = MSG::default();
     loop {
-        match unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } {
+        // SAFETY: `message` is a valid, writable MSG for the duration of the call.
+        match unsafe { GetMessageW(&raw mut message, null_mut(), 0, 0) } {
             -1 => {
                 return Err(format!(
                     "Lecture des messages Windows : {}",
@@ -505,57 +625,10 @@ pub fn run(mut config: Config, mode: Mode<'_>) -> Result<(), String> {
             WM_TIMER if message.wParam == timer => {
                 if let Mode::Gui(control) = mode {
                     while let Some(command) = control.poll() {
-                        match command {
-                            Command::Start(next) => {
-                                drop(listener.take());
-                                config = next;
-                                match Listener::start(&config) {
-                                    Ok(active) => {
-                                        listener = Some(active);
-                                        mode.publish(Update::Running(true));
-                                    }
-                                    Err(error) => {
-                                        mode.publish(Update::Running(false));
-                                        mode.warning(error);
-                                    }
-                                }
-                            }
-                            Command::Stop => {
-                                drop(listener.take());
-                                mode.publish(Update::Running(false));
-                            }
-                            Command::Reorder(order) => {
-                                reorder(&mut clients.slots, &order);
-                                if let Err(error) = clients.refresh(&config, mode, true) {
-                                    mode.warning(format!("Détection des fenêtres : {error}"));
-                                } else if let Err(error) = clients.stack() {
-                                    mode.warning(error);
-                                }
-                            }
-                            Command::PrepareInvitations(invite_config) => {
-                                let result = clients
-                                    .refresh(&invite_config, mode, false)
-                                    .map_err(|error| format!("Détection des fenêtres : {error}"))
-                                    .and_then(|()| {
-                                        let (slot, text) =
-                                            crate::window_title::invitation_commands(
-                                                &clients.shown,
-                                                &invite_config.leader,
-                                            )?;
-                                        let activation = clients.activate(Action::Slot(slot))?;
-                                        Ok((activation, text))
-                                    });
-                                match result {
-                                    Ok((Activation::Activated, text)) => {
-                                        mode.publish(Update::Invitations(Ok(text)));
-                                    }
-                                    Ok((Activation::Restricted, text)) => {
-                                        mode.publish(Update::InvitationsNeedFocus(text));
-                                    }
-                                    Err(error) => mode.publish(Update::Invitations(Err(error))),
-                                }
-                            }
-                            Command::Quit => return Ok(()),
+                        if handle_command(command, &mut config, &mut listener, &mut clients, mode)
+                            == Flow::Quit
+                        {
+                            return Ok(());
                         }
                     }
                 }

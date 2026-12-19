@@ -80,7 +80,7 @@ impl Mode<'_> {
                 }
                 #[cfg(windows)]
                 Update::InvitationsNeedFocus(text) => {
-                    println!("{text}\nActivez la fenêtre du chef pour coller les invitations.")
+                    println!("{text}\nActivez la fenêtre du chef pour coller les invitations.");
                 }
                 #[cfg(target_os = "macos")]
                 Update::AccessibilityBlocked(_) => {}

@@ -5,10 +5,12 @@ mod backend;
 #[cfg(any(windows, target_os = "macos"))]
 mod gui;
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "Win32 FFI encapsulée dans un handle RAII")]
 mod instance;
 #[cfg(any(windows, target_os = "macos"))]
 #[cfg_attr(windows, path = "windows.rs")]
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
+#[allow(unsafe_code, reason = "FFI Win32 / Accessibility macOS encapsulée")]
 mod platform;
 #[cfg(any(windows, target_os = "macos", test))]
 mod shortcuts;
@@ -17,8 +19,10 @@ mod slots;
 #[cfg(any(windows, target_os = "macos"))]
 mod updater;
 #[cfg(any(windows, target_os = "macos", test))]
+#[allow(unsafe_code, reason = "lecture des titres de fenêtres via Win32")]
 mod window_title;
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "console et boîtes de dialogue Win32")]
 mod windows_ui;
 
 fn main() -> std::process::ExitCode {
@@ -37,10 +41,10 @@ fn main() -> std::process::ExitCode {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             #[cfg(windows)]
-            if !console_mode {
-                windows_ui::show_error(&error);
-            } else {
+            if console_mode {
                 eprintln!("{error}");
+            } else {
+                windows_ui::show_error(&error);
             }
             #[cfg(not(windows))]
             eprintln!("{error}");
@@ -78,34 +82,21 @@ fn run(args: Vec<std::ffi::OsString>) -> Result<(), String> {
         }
     }
 
-    #[cfg(windows)]
-    let instance = if mode.is_none() {
-        match instance::Instance::acquire(instance::APP_INSTANCE_NAME)
-            .map_err(|error| format!("Impossible de vérifier l’application ouverte : {error}"))?
-        {
-            Some(instance) => Some(instance),
-            None => return Ok(()),
-        }
-    } else {
-        None
-    };
-
     let explicit = config_path.is_some();
-    let path = match config_path {
-        Some(path) => path,
-        None => {
-            let local = PathBuf::from("shortcuts.toml");
-            if local
-                .try_exists()
-                .map_err(|error| format!("shortcuts.toml : {error}"))?
-            {
-                local
-            } else {
-                dirs::config_dir()
-                    .ok_or("Impossible de localiser le dossier de configuration.")?
-                    .join("Dofus Window Switcher")
-                    .join(local)
-            }
+    let path = if let Some(path) = config_path {
+        path
+    } else {
+        let local = PathBuf::from("shortcuts.toml");
+        if local
+            .try_exists()
+            .map_err(|error| format!("shortcuts.toml : {error}"))?
+        {
+            local
+        } else {
+            dirs::config_dir()
+                .ok_or("Impossible de localiser le dossier de configuration.")?
+                .join("Dofus Window Switcher")
+                .join(local)
         }
     };
     let (contents, first_run) = match std::fs::read_to_string(&path) {
@@ -120,12 +111,18 @@ fn run(args: Vec<std::ffi::OsString>) -> Result<(), String> {
             Config::parse(&contents).map_err(|error| format!("{} : {error}", path.display()))?;
         platform::run(config, mode)
     } else {
+        #[cfg(windows)]
+        let Some(instance) = instance::Instance::acquire(instance::APP_INSTANCE_NAME)
+            .map_err(|error| format!("Impossible de vérifier l’application ouverte : {error}"))?
+        else {
+            return Ok(());
+        };
         gui::run(
             path,
             &contents,
             first_run,
             #[cfg(windows)]
-            instance.expect("instance graphique initialisée"),
+            instance,
         )
     }
 }

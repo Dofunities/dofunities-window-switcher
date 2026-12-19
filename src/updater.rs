@@ -140,7 +140,7 @@ fn verify_download(
     update: &Available,
 ) -> Result<(), String> {
     let mut hash = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
+    let mut buffer = vec![0u8; 64 * 1024];
     let mut size = 0u64;
     loop {
         let count = response
@@ -153,15 +153,27 @@ fn verify_download(
         if size > update.size || size > MAX_BINARY_SIZE {
             return Err("Le fichier téléchargé dépasse la taille annoncée.".into());
         }
-        hash.update(&buffer[..count]);
-        file.write_all(&buffer[..count])
-            .map_err(|error| error.to_string())?;
+        let chunk = buffer
+            .get(..count)
+            .ok_or("Lecture du téléchargement invalide.")?;
+        hash.update(chunk);
+        file.write_all(chunk).map_err(|error| error.to_string())?;
     }
-    if size != update.size || format!("{:x}", hash.finalize()) != update.digest.to_ascii_lowercase()
-    {
+    let digest = hex_digest(&hash.finalize());
+    if size != update.size || digest != update.digest.to_ascii_lowercase() {
         return Err("La vérification du fichier téléchargé a échoué.".into());
     }
     Ok(())
+}
+
+fn hex_digest(digest: &[u8]) -> String {
+    use std::fmt::Write as _;
+    digest
+        .iter()
+        .fold(String::with_capacity(digest.len() * 2), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
 }
 
 #[cfg(test)]
@@ -225,7 +237,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
         update.size = content.len() as u64;
-        update.digest = format!("{:x}", Sha256::digest(content));
+        update.digest = hex_digest(&Sha256::digest(content));
         let mut output = Vec::new();
         assert!(verify_download(&content[..], &mut output, &update).is_ok());
         assert_eq!(output, content);

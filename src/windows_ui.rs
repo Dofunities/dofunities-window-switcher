@@ -8,6 +8,7 @@ use windows_sys::Win32::{
 };
 
 pub fn attach_console() -> io::Result<()> {
+    // SAFETY: these console APIs take no pointers; the returned handle is only compared.
     unsafe {
         if AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
             return Ok(());
@@ -26,6 +27,7 @@ pub fn attach_console() -> io::Result<()> {
 pub fn show_error(message: &str) {
     let message: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
     let title: Vec<u16> = "Dofunities".encode_utf16().chain(Some(0)).collect();
+    // SAFETY: both buffers are NUL-terminated UTF-16 and outlive the modal call.
     unsafe {
         MessageBoxW(
             null_mut(),
