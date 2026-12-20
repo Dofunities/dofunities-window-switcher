@@ -24,11 +24,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow, GetMessageW,
     GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
     HC_ACTION, HHOOK, IsHungAppWindow, IsIconic, IsWindowVisible, KillTimer, LLMHF_INJECTED, MSG,
-    MSLLHOOKSTRUCT, PostThreadMessageW, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindowAsync,
-    UnhookWindowsHookEx, WH_MOUSE_LL, WM_APP, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, WS_EX_TOOLWINDOW, WindowFromPoint,
+    MSLLHOOKSTRUCT, PostMessageW, PostThreadMessageW, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW,
+    ShowWindowAsync, UnhookWindowsHookEx, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_HOTKEY, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WS_EX_TOOLWINDOW, WindowFromPoint,
 };
 
 const MOUSE_SHORTCUT: u32 = WM_APP + 1;
@@ -237,6 +237,30 @@ impl Clients {
             }
         }
         Ok(Activation::Activated)
+    }
+
+    fn close_all(&self) -> Result<(), String> {
+        let mut errors = Vec::new();
+        for window in self.slots.iter().flatten() {
+            let mut pid = 0;
+            // SAFETY: `pid` is writable and `window.hwnd` came from the current window scan.
+            let thread = unsafe { GetWindowThreadProcessId(window.hwnd, &raw mut pid) };
+            if thread == 0 || pid != window.pid {
+                continue;
+            }
+            // SAFETY: the live window was verified above; WM_CLOSE is posted asynchronously.
+            if unsafe { PostMessageW(window.hwnd, WM_CLOSE, 0, 0) } == 0 {
+                errors.push(Error::last_os_error().to_string());
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Impossible d’envoyer la fermeture à certaines fenêtres Dofus : {}",
+                errors.join("; ")
+            ))
+        }
     }
 
     /// Empile les fenêtres Dofus dans l’ordre des emplacements, sous la première, sans les activer.
@@ -555,6 +579,14 @@ fn handle_command(
             } else if let Err(error) = clients.stack() {
                 mode.warning(error);
             }
+        }
+        #[cfg(windows)]
+        Command::CloseAllWindows => {
+            let result = clients
+                .refresh(config, mode, true)
+                .map_err(|error| format!("Détection des fenêtres : {error}"))
+                .and_then(|()| clients.close_all());
+            mode.publish(Update::WindowsClosed(result));
         }
         Command::PrepareInvitations(invite_config) => {
             let result = clients

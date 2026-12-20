@@ -70,11 +70,13 @@ d’affecter une lettre ou le clic gauche seuls : les entrées assignées sont
 interceptées et ne parviennent plus au jeu. Sur Windows, les raccourcis ne
 changent pas de fenêtre lorsque l’interface de Dofunities est au premier plan.
 
-Sur Windows, fermer la fenêtre conserve l’application active dans la zone de
-notification. Cliquez sur son icône pour la rouvrir ; son menu contextuel
-permet de la quitter complètement. Windows décide si l’icône apparaît parmi
-les icônes cachées. Un nouveau lancement réaffiche également l’application
-déjà ouverte, sans démarrer une seconde instance.
+En fermant la fenêtre du gestionnaire, choisissez de le réduire, de le quitter
+seul ou de demander également la fermeture des fenêtres Dofus. Cette dernière
+option ne force pas la fermeture : les clients peuvent demander confirmation.
+Pour rouvrir le gestionnaire réduit, cliquez sur son icône dans la zone de
+notification Windows ou dans la barre des menus macOS. Son menu contextuel
+permet également de le quitter. Windows décide si l’icône apparaît parmi les
+icônes cachées ; un nouveau lancement réaffiche l’application déjà ouverte.
 
 | Action | Raccourci par défaut |
 |---|---|

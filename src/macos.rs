@@ -35,6 +35,7 @@ const OTHER_DOWN: u32 = 25;
 const OTHER_UP: u32 = 26;
 const TAP_TIMEOUT: u32 = 0xffff_fffe;
 const TAP_DISABLED: u32 = 0xffff_ffff;
+const AX_CANNOT_COMPLETE: i32 = -25204;
 const NO_AX_VALUE: i32 = -25212;
 const UNSUPPORTED_AX_ATTRIBUTE: i32 = -25205;
 pub const AX_PERMISSION: &str = "Autorisez le terminal (ou cet exécutable) dans Réglages Système > Confidentialité et sécurité > Accessibilité, puis relancez.";
@@ -142,6 +143,65 @@ struct Window {
     app: Retained<NSRunningApplication>,
     element: Cf,
     title: String,
+}
+
+impl Window {
+    fn is_closed(&self) -> bool {
+        if self.app.isTerminated() {
+            return true;
+        }
+        // SAFETY: Create rule; a null result is rejected before wrapping.
+        let ax_app = unsafe { AXUIElementCreateApplication(self.app.processIdentifier()) };
+        if ax_app.is_null() {
+            return false;
+        }
+        let ax_app = Cf(ax_app);
+        // SAFETY: `ax_app` is a live AX element.
+        unsafe { AXUIElementSetMessagingTimeout(ax_app.0, 0.2) };
+        let Ok(Some(windows)) = ax_value(&ax_app, c"AXWindows") else {
+            return self.app.isTerminated();
+        };
+        // SAFETY: `windows` is a live CF object whose type is checked before array access.
+        if unsafe { CFGetTypeID(windows.0) != CFArrayGetTypeID() } {
+            return false;
+        }
+        let array = windows.0.cast();
+        // SAFETY: `windows` is a live CFArray. Elements are borrowed within its lifetime;
+        // `self.element` is a live CF object.
+        unsafe {
+            (0..CFArrayGetCount(array)).all(|index| {
+                let element = CFArrayGetValueAtIndex(array, index);
+                !element.is_null()
+                    && CFGetTypeID(element) == AXUIElementGetTypeID()
+                    && CFEqual(self.element.0, element) == 0
+            })
+        }
+    }
+
+    fn confirm_closed(&self) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            if self.is_closed() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            // SAFETY: this runs the current thread's default run loop briefly.
+            let status = unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, 0) };
+            if status == kCFRunLoopRunFinished || status == kCFRunLoopRunStopped {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+fn close_action_result(error: i32, confirm_closed: impl FnOnce() -> bool) -> Result<(), String> {
+    if error == 0 || (error == AX_CANNOT_COMPLETE && confirm_closed()) {
+        Ok(())
+    } else {
+        Err(format!("erreur AX {error}"))
+    }
 }
 
 #[derive(Default)]
@@ -362,6 +422,43 @@ impl Clients {
             ));
         }
         Ok(())
+    }
+
+    fn close_all(&self) -> Result<(), String> {
+        if !self.errors.is_empty() {
+            return Err(
+                "Impossible de lire toutes les fenêtres Dofus. Vérifiez les autorisations d’accessibilité et réessayez.".into(),
+            );
+        }
+        let press = name(c"AXPress").ok_or("Impossible de préparer la requête d’accessibilité.")?;
+        let mut errors = Vec::new();
+        for window in &self.windows {
+            let result = match ax_value(&window.element, c"AXCloseButton") {
+                Ok(Some(button)) => {
+                    // SAFETY: `button` is a live CF object and is checked before use as an AX element.
+                    if unsafe { CFGetTypeID(button.0) != AXUIElementGetTypeID() } {
+                        Err("bouton de fermeture invalide".into())
+                    } else {
+                        // SAFETY: the button is a live AX element and `press` is a live CFString.
+                        let error = unsafe { AXUIElementPerformAction(button.0, press.0.cast()) };
+                        close_action_result(error, || window.confirm_closed())
+                    }
+                }
+                Ok(None) => Err("bouton de fermeture indisponible".into()),
+                Err(error) => close_action_result(error, || window.confirm_closed()),
+            };
+            if let Err(error) = result {
+                errors.push(format!("{} : {error}", window.title));
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Impossible de demander la fermeture de certaines fenêtres Dofus : {}",
+                errors.join("; ")
+            ))
+        }
     }
 }
 
@@ -764,6 +861,17 @@ pub fn run(mut config: Config, mode: Mode<'_>) -> Result<(), String> {
                         autoreleasepool(|_| clients.refresh(&config, mode, true));
                     }
                 }
+                Some(Command::CloseAllWindows) => {
+                    let result = if is_trusted() {
+                        autoreleasepool(|_| {
+                            clients.refresh(&config, mode, true);
+                            clients.close_all()
+                        })
+                    } else {
+                        Err(AX_PERMISSION.into())
+                    };
+                    mode.publish(Update::WindowsClosed(result));
+                }
                 Some(Command::PrepareInvitations(invite_config)) => {
                     let result = prepare_invitations(&mut clients, &invite_config, mode);
                     mode.publish(Update::Invitations(result));
@@ -815,6 +923,24 @@ pub fn run(mut config: Config, mode: Mode<'_>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_action_accepts_timeout_only_when_window_is_confirmed_closed() {
+        assert!(close_action_result(AX_CANNOT_COMPLETE, || true).is_ok());
+        assert_eq!(
+            close_action_result(AX_CANNOT_COMPLETE, || false),
+            Err("erreur AX -25204".into())
+        );
+    }
+
+    #[test]
+    fn close_action_does_not_probe_other_results() {
+        assert!(close_action_result(0, || panic!("vérification inattendue")).is_ok());
+        assert_eq!(
+            close_action_result(-25205, || panic!("vérification inattendue")),
+            Err("erreur AX -25205".into())
+        );
+    }
 
     #[test]
     fn cross_platform_defaults_map_only_to_mac_arrow_keys() {

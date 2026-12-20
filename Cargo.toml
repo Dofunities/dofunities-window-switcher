@@ -27,9 +27,9 @@ semver = "1"
 self-replace = "1"
 sha2 = "0.11"
 tempfile = "3"
+tray-icon = { version = "0.28", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-tray-icon = { version = "0.28", default-features = false }
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",

@@ -11,6 +11,7 @@ pub enum Command {
     Stop,
     /// Nouvel ordre des fenêtres, exprimé avec leurs numéros actuels.
     Reorder(Vec<usize>),
+    CloseAllWindows,
     PrepareInvitations(Config),
     Quit,
 }
@@ -23,6 +24,7 @@ pub enum Update {
     Invitations(Result<String, String>),
     #[cfg(windows)]
     ForegroundRestricted,
+    WindowsClosed(Result<(), String>),
     #[cfg(windows)]
     InvitationsNeedFocus(String),
     #[cfg(target_os = "macos")]
@@ -78,6 +80,8 @@ impl Mode<'_> {
                         "Windows limite la bascule automatique. Sélectionnez la fenêtre manuellement."
                     );
                 }
+                Update::WindowsClosed(Ok(())) => {}
+                Update::WindowsClosed(Err(error)) => eprintln!("{error}"),
                 #[cfg(windows)]
                 Update::InvitationsNeedFocus(text) => {
                     println!("{text}\nActivez la fenêtre du chef pour coller les invitations.");

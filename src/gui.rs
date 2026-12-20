@@ -1,6 +1,5 @@
 mod class_portraits;
 mod shortcut_capture;
-#[cfg(windows)]
 mod tray;
 
 use crate::backend::{Command, Control, Mode, Update};
@@ -13,8 +12,9 @@ use eframe::egui::{
 };
 use egui_material_icons::icons::{
     ICON_CHECK_CIRCLE, ICON_DASHBOARD, ICON_DRAG_INDICATOR, ICON_ERROR, ICON_GROUP, ICON_GROUP_ADD,
-    ICON_HOURGLASS, ICON_INFO, ICON_PAUSE, ICON_PLAY_ARROW, ICON_SAVE, ICON_SETTINGS,
-    ICON_SYSTEM_UPDATE_ALT, ICON_UNDO, ICON_WARNING,
+    ICON_HOURGLASS, ICON_INFO, ICON_KEYBOARD_ARROW_RIGHT, ICON_LOGOUT, ICON_MINIMIZE, ICON_PAUSE,
+    ICON_PLAY_ARROW, ICON_SAVE, ICON_SETTINGS, ICON_SYSTEM_UPDATE_ALT, ICON_UNDO, ICON_WARNING,
+    ICON_WINDOW_CLOSED,
 };
 use shortcut_capture::{Device, Target, read_input};
 use std::io::Write;
@@ -150,10 +150,11 @@ struct Interface {
     capture: Option<Capture>,
     software_update: SoftwareUpdate,
     software_update_rx: Option<Receiver<UpdateResult>>,
-    #[cfg(windows)]
     tray: Option<tray::Tray>,
-    #[cfg(windows)]
     quitting: bool,
+    close_confirmation_open: bool,
+    close_all_pending: bool,
+    close_error: Option<String>,
     #[cfg(windows)]
     #[allow(
         dead_code,
@@ -214,7 +215,6 @@ impl Interface {
         first_run: bool,
         ctx: &egui::Context,
     ) -> std::io::Result<Self> {
-        #[cfg(windows)]
         let tray = tray::Tray::new(ctx).map_err(std::io::Error::other)?;
         let (commands, command_rx) = mpsc::channel();
         let (update_tx, updates) = mpsc::channel();
@@ -252,10 +252,11 @@ impl Interface {
             capture: None,
             software_update: SoftwareUpdate::Checking,
             software_update_rx: None,
-            #[cfg(windows)]
             tray: Some(tray),
-            #[cfg(windows)]
             quitting: false,
+            close_confirmation_open: false,
+            close_all_pending: false,
+            close_error: None,
             #[cfg(windows)]
             instance_guard: None,
         };
@@ -427,7 +428,12 @@ impl Interface {
         self.listener = ListenerState::Unavailable;
         self.pending = false;
         self.foreground_restricted = false;
-        self.warning = Some(error.into());
+        let error = error.into();
+        if self.close_all_pending {
+            self.close_all_pending = false;
+            self.close_error = Some(error.clone());
+        }
+        self.warning = Some(error);
     }
 
     fn receive(&mut self, ctx: &egui::Context) {
@@ -470,6 +476,18 @@ impl Interface {
                     self.notification = None;
                     self.warning = None;
                     self.foreground_restricted = true;
+                }
+                Ok(Update::WindowsClosed(result)) => {
+                    self.close_all_pending = false;
+                    match result {
+                        Ok(()) => {
+                            self.close_confirmation_open = false;
+                            self.close_error = None;
+                            self.quitting = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Err(error) => self.close_error = Some(error),
+                    }
                 }
                 Ok(Update::Invitations(result)) => {
                     self.pending = false;
@@ -1071,12 +1089,24 @@ impl Drop for Interface {
 
 impl eframe::App for Interface {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        #[cfg(windows)]
         {
             while let Some(action) = self.tray.as_ref().and_then(tray::Tray::next_action) {
-                tray::handle_window(ctx, &mut self.quitting, Some(action));
+                tray::handle_window(
+                    ctx,
+                    &mut self.quitting,
+                    &mut self.close_confirmation_open,
+                    Some(action),
+                );
             }
-            tray::handle_window(ctx, &mut self.quitting, None);
+            tray::handle_window(
+                ctx,
+                &mut self.quitting,
+                &mut self.close_confirmation_open,
+                None,
+            );
+            if self.close_all_pending {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
         }
         self.receive(ctx);
         self.receive_software_update();
@@ -1173,12 +1203,181 @@ impl Interface {
                             });
                     });
             });
+        self.close_confirmation(&ctx);
+    }
+
+    fn close_confirmation(&mut self, ctx: &egui::Context) {
+        if !self.close_confirmation_open {
+            return;
+        }
+        let enabled = !self.close_all_pending;
+        let modal = egui::Modal::new(egui::Id::unique("close_confirmation"))
+            .backdrop_color(Color::from_black_alpha(185))
+            .frame(close_confirmation_frame())
+            .show(ctx, |ui| {
+                ui.set_width(468.0);
+                eyebrow(ui, "GESTIONNAIRE DE FENÊTRES", GREEN);
+                ui.add_space(5.0);
+                title(ui, "À bientôt ?", 26.0, TEXT);
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new("Choisissez ce que vous souhaitez faire avant de partir.")
+                        .size(13.0)
+                        .color(MUTED),
+                );
+                ui.add_space(14.0);
+                if let Some(error) = &self.close_error {
+                    warning_frame().show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| warning_text(ui, error));
+                    });
+                    ui.add_space(8.0);
+                }
+                if self.close_all_pending {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Fermeture des fenêtres Dofus…").color(MUTED));
+                    });
+                    ui.add_space(8.0);
+                }
+                let (reduce, close_all, quit) = ui
+                    .add_enabled_ui(enabled, |ui| {
+                        let reduce = close_option(
+                            ui,
+                            ICON_MINIMIZE,
+                            tray::REDUCE_LABEL,
+                            "Le gestionnaire reste actif en arrière-plan.",
+                            GREEN,
+                        );
+                        ui.add_space(3.0);
+                        let quit = close_option(
+                            ui,
+                            ICON_LOGOUT,
+                            "Juste quitter le gestionnaire",
+                            "Vos fenêtres Dofus restent ouvertes.",
+                            GOLD,
+                        );
+                        ui.add_space(3.0);
+                        let close_all = close_option(
+                            ui,
+                            ICON_WINDOW_CLOSED,
+                            "Fermer toutes les fenêtres et fermer le gestionnaire",
+                            "Une confirmation peut être demandée dans Dofus.",
+                            RED,
+                        );
+                        (reduce, close_all, quit)
+                    })
+                    .inner;
+                ui.add_space(8.0);
+                let cancel = ui
+                    .add_enabled(enabled, Button::new("Annuler").frame(false))
+                    .clicked();
+                (reduce, close_all, quit, cancel)
+            });
+        if !self.close_all_pending && (modal.inner.3 || modal.should_close()) {
+            self.close_confirmation_open = false;
+            self.close_error = None;
+            return;
+        }
+        if modal.inner.0 {
+            self.close_confirmation_open = false;
+            self.close_error = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        } else if modal.inner.1 {
+            self.close_error = None;
+            if self.commands.send(Command::CloseAllWindows).is_ok() {
+                self.close_all_pending = true;
+            } else {
+                self.close_error =
+                    Some("Le service de détection est arrêté. Relancez l’utilitaire.".into());
+            }
+        } else if modal.inner.2 {
+            self.close_confirmation_open = false;
+            self.close_error = None;
+            self.quitting = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 
     #[cfg(test)]
     fn render(&mut self, ctx: &egui::Context) {
         ctx.root_ui(|ui| self.render_ui(ui));
     }
+}
+
+fn close_confirmation_frame() -> Frame {
+    Frame::new()
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0, LINE))
+        .corner_radius(18)
+        .inner_margin(24)
+        .shadow(egui::Shadow {
+            offset: [0, 10],
+            blur: 32,
+            spread: 0,
+            color: Color::from_black_alpha(120),
+        })
+}
+
+fn close_option(
+    ui: &mut Ui,
+    glyph: egui_material_icons::MaterialIcon,
+    label: &str,
+    description: &str,
+    accent: Color,
+) -> bool {
+    let mut frame = Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, LINE))
+        .corner_radius(11)
+        .inner_margin(Margin::symmetric(12, 10))
+        .begin(ui);
+    frame
+        .content_ui
+        .set_width((ui.available_width() - 26.0).max(0.0));
+    let row_width = frame.content_ui.available_width();
+    frame.content_ui.allocate_ui_with_layout(
+        vec2(row_width, 40.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.allocate_ui_with_layout(
+                vec2(40.0, 40.0),
+                Layout::top_down(Align::Center).with_main_align(Align::Center),
+                |ui| {
+                    Frame::new()
+                        .fill(accent.gamma_multiply(0.12))
+                        .corner_radius(8)
+                        .inner_margin(8)
+                        .show(ui, |ui| {
+                            ui.label(icon(glyph, accent).size(20.0));
+                        });
+                },
+            );
+            let text_width = (ui.available_width() - 28.0).max(0.0);
+            ui.allocate_ui_with_layout(
+                vec2(text_width, 40.0),
+                Layout::top_down(Align::Min).with_main_align(Align::Center),
+                |ui| {
+                    ui.label(RichText::new(label).size(14.0).color(TEXT).strong());
+                    ui.label(RichText::new(description).size(12.0).color(MUTED));
+                },
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(icon(ICON_KEYBOARD_ARROW_RIGHT, MUTED).size(20.0));
+            });
+        },
+    );
+    let response = frame
+        .allocate_space(ui)
+        .interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+    if (response.hovered() || response.has_focus()) && ui.is_enabled() {
+        frame.frame.fill = Color::from_rgb(46, 67, 53);
+        frame.frame.stroke = Stroke::new(1.0, accent);
+    }
+    frame.paint(ui);
+    response.clicked()
 }
 
 fn warning_frame() -> Frame {
@@ -1472,10 +1671,11 @@ mod tests {
             capture: None,
             software_update: SoftwareUpdate::Current,
             software_update_rx: None,
-            #[cfg(windows)]
             tray: None,
-            #[cfg(windows)]
             quitting: false,
+            close_confirmation_open: false,
+            close_all_pending: false,
+            close_error: None,
             #[cfg(windows)]
             instance_guard: None,
         };
@@ -1519,6 +1719,47 @@ mod tests {
             Shape::Text(text) if text.galley.text() == label => Some(text.visual_bounding_rect()),
             _ => None,
         })
+    }
+
+    fn text_layout_bounds(output: &egui::FullOutput, label: &str) -> Option<Rect> {
+        output.shapes.iter().find_map(|entry| match &entry.shape {
+            Shape::Text(text) if text.galley.text() == label => {
+                Some(text.galley.rect.translate(text.pos.to_vec2()))
+            }
+            _ => None,
+        })
+    }
+
+    fn click_close_option(ui: &mut Interface, ctx: &egui::Context, label: &str) -> TestOutput {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(760.0, 540.0));
+        let frame = |ui: &mut Interface, events| {
+            run_frame(
+                ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| ui.close_confirmation(ctx),
+            )
+        };
+        drop(frame(ui, vec![]));
+        let shown = frame(ui, vec![]);
+        let pos = bounds(&shown, label)
+            .unwrap_or_else(|| panic!("bouton de fermeture absent : {label}"))
+            .center();
+        drop(shown);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        drop(frame(
+            ui,
+            vec![egui::Event::PointerMoved(pos), button(true)],
+        ));
+        frame(ui, vec![button(false)])
     }
 
     #[test]
@@ -1839,6 +2080,194 @@ mod tests {
                 .commands
                 .iter()
                 .any(|command| matches!(command, egui::OutputCommand::CopyText(_)))
+        );
+    }
+
+    #[test]
+    fn close_confirmation_offers_all_options_and_can_minimize_to_tray() {
+        let ctx = egui::Context::default();
+        let (mut ui, commands) = test_interface(&ctx);
+        ui.close_confirmation_open = true;
+        drop(run_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(760.0, 540.0))),
+                ..Default::default()
+            },
+            |ctx| ui.close_confirmation(ctx),
+        ));
+        let output = run_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(760.0, 540.0))),
+                ..Default::default()
+            },
+            |ctx| ui.close_confirmation(ctx),
+        );
+        for label in [
+            tray::REDUCE_LABEL,
+            "Fermer toutes les fenêtres et fermer le gestionnaire",
+            "Juste quitter le gestionnaire",
+            "Annuler",
+        ] {
+            let rect = bounds(&output, label).unwrap_or_else(|| panic!("option absente : {label}"));
+            assert!(
+                Rect::from_min_size(Pos2::ZERO, vec2(760.0, 540.0)).contains_rect(rect),
+                "option hors écran : {label}"
+            );
+        }
+        for (glyph, label, description) in [
+            (
+                ICON_MINIMIZE,
+                tray::REDUCE_LABEL,
+                "Le gestionnaire reste actif en arrière-plan.",
+            ),
+            (
+                ICON_LOGOUT,
+                "Juste quitter le gestionnaire",
+                "Vos fenêtres Dofus restent ouvertes.",
+            ),
+            (
+                ICON_WINDOW_CLOSED,
+                "Fermer toutes les fenêtres et fermer le gestionnaire",
+                "Une confirmation peut être demandée dans Dofus.",
+            ),
+        ] {
+            let icon = text_layout_bounds(&output, glyph.codepoint).unwrap();
+            let text = text_layout_bounds(&output, label)
+                .unwrap()
+                .union(text_layout_bounds(&output, description).unwrap());
+            let card = output
+                .shapes
+                .iter()
+                .find_map(|entry| match &entry.shape {
+                    Shape::Rect(shape)
+                        if shape.rect.width() > 400.0
+                            && (50.0..90.0).contains(&shape.rect.height())
+                            && shape.rect.contains(text.center()) =>
+                    {
+                        Some(shape.rect)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("carte absente pour {label}"));
+            assert!(
+                (icon.center().y - text.center().y).abs() < 3.0,
+                "icône et texte non alignés : {label} ({icon:?}, {text:?})"
+            );
+            assert!(
+                (card.center().y - text.center().y).abs() < 3.0,
+                "contenu non centré : {label} ({card:?}, {text:?})"
+            );
+        }
+        drop(output);
+
+        let output = click_close_option(&mut ui, &ctx, tray::REDUCE_LABEL);
+        assert!(
+            output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&egui::ViewportCommand::Visible(false))
+        );
+        assert!(!ui.close_confirmation_open);
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn close_confirmation_can_quit_only_the_manager() {
+        let ctx = egui::Context::default();
+        let (mut ui, commands) = test_interface(&ctx);
+        ui.close_confirmation_open = true;
+
+        let output = click_close_option(&mut ui, &ctx, "Juste quitter le gestionnaire");
+        assert!(
+            output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&egui::ViewportCommand::Close)
+        );
+        assert!(ui.quitting);
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn close_confirmation_can_be_cancelled() {
+        let ctx = egui::Context::default();
+        let (mut ui, commands) = test_interface(&ctx);
+        ui.close_confirmation_open = true;
+
+        let _output = click_close_option(&mut ui, &ctx, "Annuler");
+        assert!(!ui.close_confirmation_open);
+        assert!(!ui.quitting);
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn close_confirmation_disables_choices_while_closing_windows() {
+        let ctx = egui::Context::default();
+        let (mut ui, commands) = test_interface(&ctx);
+        ui.close_confirmation_open = true;
+        ui.close_all_pending = true;
+
+        let _output = click_close_option(&mut ui, &ctx, "Juste quitter le gestionnaire");
+        assert!(ui.close_confirmation_open);
+        assert!(ui.close_all_pending);
+        assert!(!ui.quitting);
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn close_confirmation_waits_for_dofus_close_requests_before_quitting() {
+        let ctx = egui::Context::default();
+        let (mut ui, commands) = test_interface(&ctx);
+        ui.close_confirmation_open = true;
+
+        let output = click_close_option(
+            &mut ui,
+            &ctx,
+            "Fermer toutes les fenêtres et fermer le gestionnaire",
+        );
+        assert!(matches!(commands.try_recv(), Ok(Command::CloseAllWindows)));
+        assert!(ui.close_all_pending);
+        assert!(
+            !output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&egui::ViewportCommand::Close)
+        );
+        drop(output);
+
+        let (updates, receiver) = mpsc::channel();
+        ui.updates = receiver;
+        updates.send(Update::WindowsClosed(Ok(()))).unwrap();
+        let output = run_frame(&ctx, egui::RawInput::default(), |ctx| ui.receive(ctx));
+        assert!(!ui.close_all_pending);
+        assert!(ui.quitting);
+        assert!(
+            output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&egui::ViewportCommand::Close)
+        );
+    }
+
+    #[test]
+    fn close_confirmation_keeps_manager_open_when_closing_windows_fails() {
+        let ctx = egui::Context::default();
+        let (mut ui, _) = test_interface(&ctx);
+        let (updates, receiver) = mpsc::channel();
+        ui.updates = receiver;
+        ui.close_confirmation_open = true;
+        ui.close_all_pending = true;
+        updates
+            .send(Update::WindowsClosed(Err("Accès refusé".into())))
+            .unwrap();
+
+        let output = run_frame(&ctx, egui::RawInput::default(), |ctx| ui.receive(ctx));
+        assert!(ui.close_confirmation_open);
+        assert!(!ui.close_all_pending);
+        assert!(!ui.quitting);
+        assert_eq!(ui.close_error.as_deref(), Some("Accès refusé"));
+        assert!(
+            !output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&egui::ViewportCommand::Close)
         );
     }
 

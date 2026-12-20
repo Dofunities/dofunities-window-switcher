@@ -8,6 +8,11 @@ use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem},
 };
 
+#[cfg(windows)]
+pub(super) const REDUCE_LABEL: &str = "Réduire dans la zone de notification";
+#[cfg(target_os = "macos")]
+pub(super) const REDUCE_LABEL: &str = "Réduire dans la barre des menus";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action {
     Open,
@@ -83,18 +88,25 @@ impl Tray {
     }
 }
 
-pub(super) fn handle_window(ctx: &egui::Context, quitting: &mut bool, action: Option<Action>) {
+pub(super) fn handle_window(
+    ctx: &egui::Context,
+    quitting: &mut bool,
+    close_confirmation_open: &mut bool,
+    action: Option<Action>,
+) {
     if action == Some(Action::Quit) {
         *quitting = true;
+        *close_confirmation_open = false;
         ctx.send_viewport_cmd(ViewportCommand::Close);
     } else if action == Some(Action::Open) {
+        *close_confirmation_open = false;
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
     }
     if !*quitting && ctx.input(|input| input.viewport().close_requested()) {
         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        *close_confirmation_open = true;
     }
 }
 
@@ -106,14 +118,17 @@ mod tests {
     fn close_hides_open_restores_and_quit_really_closes() {
         let ctx = egui::Context::default();
         let mut quitting = false;
+        let mut close_confirmation_open = false;
         let mut input = egui::RawInput::default();
         input
             .viewports
             .get_mut(&egui::ViewportId::ROOT)
             .unwrap()
             .events = vec![egui::ViewportEvent::Close];
-        let pass = |input, action, quitting: &mut bool| {
-            let output = ctx.run_pass(input, |ctx| handle_window(ctx, quitting, action));
+        let pass = |input, action, quitting: &mut bool, close_confirmation_open: &mut bool| {
+            let output = ctx.run_pass(input, |ctx| {
+                handle_window(ctx, quitting, close_confirmation_open, action);
+            });
             let commands = output.viewport_output[&egui::ViewportId::ROOT]
                 .commands
                 .clone();
@@ -121,19 +136,36 @@ mod tests {
             commands
         };
 
-        let commands = pass(input.clone(), None, &mut quitting);
+        let commands = pass(
+            input.clone(),
+            None,
+            &mut quitting,
+            &mut close_confirmation_open,
+        );
         assert!(commands.contains(&ViewportCommand::CancelClose));
-        assert!(commands.contains(&ViewportCommand::Visible(false)));
+        assert!(!commands.contains(&ViewportCommand::Visible(false)));
+        assert!(close_confirmation_open);
         assert!(!quitting);
 
-        let commands = pass(egui::RawInput::default(), Some(Action::Open), &mut quitting);
+        let commands = pass(
+            egui::RawInput::default(),
+            Some(Action::Open),
+            &mut quitting,
+            &mut close_confirmation_open,
+        );
         assert!(commands.contains(&ViewportCommand::Visible(true)));
         assert!(commands.contains(&ViewportCommand::Focus));
+        assert!(!close_confirmation_open);
 
-        let commands = pass(egui::RawInput::default(), Some(Action::Quit), &mut quitting);
+        let commands = pass(
+            egui::RawInput::default(),
+            Some(Action::Quit),
+            &mut quitting,
+            &mut close_confirmation_open,
+        );
         assert!(commands.contains(&ViewportCommand::Close));
         assert!(quitting);
-        let commands = pass(input, None, &mut quitting);
+        let commands = pass(input, None, &mut quitting, &mut close_confirmation_open);
         assert!(!commands.contains(&ViewportCommand::CancelClose));
     }
 }
